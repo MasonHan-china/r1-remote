@@ -1,9 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  loadAiRoleId,
   loadMatrixGrid,
   loadMotorCalibration,
+  loadSavedPrograms,
+  loadSequenceMeta,
   loadSequenceSteps,
+  makeUniqueCopyName,
+  MAX_SAVED_PROGRAMS,
+  MAX_SEQUENCE_STEPS,
+  saveAiRoleId,
+  saveSavedPrograms,
+  saveSequenceMeta,
   saveSequenceSteps,
+  type SavedProgram,
 } from '../src/storage/prefs';
 
 function createMemoryStorage() {
@@ -51,15 +61,67 @@ describe('storage/prefs resilience', () => {
     localStorage.setItem('r1_matrix_grid_v1', '[1,2,3]');
     expect(loadMatrixGrid().length).toBe(8);
 
-    // Invalid step entries (e.g., missing fields or null brightness/waitSec) are filtered out safely
+    // Invalid step entries (e.g., missing fields, invalid voice/face, >180B TTS, or null brightness) are filtered out safely
     localStorage.setItem(
       'r1_seq_steps_v1',
       JSON.stringify([
         { id: 'ok1', type: 'wait', durationSec: 1.5 },
+        { id: 'ok2', type: 'move', direction: 'arc_left', speed: 150, durationSec: 99 },
         { id: 'bad1', type: 'text', message: 'HI', brightness: null, waitSec: 2 },
         { id: 'bad2', type: 'move', direction: 'warp', speed: 50, durationSec: 1 },
+        { id: 'bad3', type: 'speak', text: '   ', voice: 'longqiang_v2', waitSec: 3 },
+        { id: 'bad4', type: 'speak', text: '你好', voice: 'unknown_voice', waitSec: 3 },
+        { id: 'bad5', type: 'speak', text: '你'.repeat(65), voice: 'longqiang_v2', waitSec: 3 },
+        { id: 'bad6', type: 'face', faceId: 'nonexistent', brightness: 3 },
       ])
     );
-    expect(loadSequenceSteps()).toEqual([{ id: 'ok1', type: 'wait', durationSec: 1.5 }]);
+    expect(loadSequenceSteps()).toEqual([
+      { id: 'ok1', type: 'wait', durationSec: 1.5 },
+      { id: 'ok2', type: 'move', direction: 'arc_left', speed: 100, durationSec: 10 },
+    ]);
+  });
+
+  it('persists saved programs with strict caps/sanitization, unique copy names, meta/AI role, and surfaces quota failure', () => {
+    const manySteps = Array.from({ length: MAX_SEQUENCE_STEPS + 10 }, (_, i) => ({
+      id: `s${i}`,
+      type: 'wait' as const,
+      durationSec: 0.5,
+    }));
+    const programs: SavedProgram[] = Array.from({ length: MAX_SAVED_PROGRAMS + 5 }, (_, i) => ({
+      id: `p${i}`,
+      name: `舞曲\u0007 ${i}`,
+      bgmId: i % 2 === 0 ? 'disco_party' : ('invalid_bgm' as unknown as 'none'),
+      steps: i === 0 ? manySteps : [{ id: 'w1', type: 'wait', durationSec: 1 }],
+      updatedAt: 1000 + i,
+    }));
+
+    expect(saveSavedPrograms(programs)).toBe(true);
+    const loaded = loadSavedPrograms();
+    expect(loaded.length).toBe(MAX_SAVED_PROGRAMS);
+    expect(loaded[0].name).toBe('舞曲 0'); // control char stripped
+    expect(loaded[0].steps.length).toBe(MAX_SEQUENCE_STEPS);
+    expect(loaded[0].bgmId).toBe('disco_party');
+    expect(loaded[1].bgmId).toBe('none'); // invalid bgm sanitized
+
+    expect(makeUniqueCopyName('快乐舞', ['快乐舞', '快乐舞(2)'])).toBe('快乐舞(3)');
+
+    // Draft meta & AI role persistence
+    expect(saveSequenceMeta({ name: '周末狂欢', bgmId: 'cyber_robot' })).toBe(true);
+    expect(loadSequenceMeta()).toEqual({ name: '周末狂欢', bgmId: 'cyber_robot' });
+    expect(saveAiRoleId(3)).toBe(true);
+    expect(loadAiRoleId()).toBe(3);
+    expect(saveAiRoleId(99)).toBe(true);
+    expect(loadAiRoleId()).toBe(15);
+
+    // Storage QuotaExceededError returns false instead of silently succeeding
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: () => {},
+      clear: () => {},
+    };
+    expect(saveSavedPrograms(loaded)).toBe(false);
   });
 });

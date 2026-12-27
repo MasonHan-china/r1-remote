@@ -4,10 +4,12 @@ import {
   encodeBitmapPayload,
   encodeClearScreenPayload,
   encodeMotorPayload,
+  encodeOpenAiPayload,
   encodeResetPayload,
   encodeScrollTextPayload,
   encodeSpeakPayload,
   encodeStopPayload,
+  encodeUnlockAiPayload,
   type MatrixCalibration,
   type MotorCalibration,
 } from '../protocol/blufi';
@@ -505,13 +507,105 @@ export class R1Controller {
     await this.queue.enqueue(payload, true);
   }
 
-  async resetRobot(): Promise<void> {
-    if (this.disconnectingPromise) throw new Error('正在断开蓝牙，请稍后重试');
+  private async requireStoppedBeforeControl(): Promise<void> {
     this.cancelPulse();
     this.stopHeartbeat();
     this.currentMotor = { left: 0, right: 0 };
+    this.queue.dropPendingMotorCommands();
+    if (!this.transport.isConnected) {
+      this.motorNeedsStop = false;
+      return;
+    }
+
+    const mySession = this.stopSessionId;
+    const myMotorGen = this.motorCommandGen;
+
+    const sendStopOnce = async () => {
+      await this.queue.enqueueStop(encodeStopPayload());
+      if (this.stopSessionId === mySession && this.motorCommandGen === myMotorGen) {
+        this.motorNeedsStop = false;
+      }
+    };
+
+    try {
+      await sendStopOnce();
+    } catch {
+      if (this.transport.isConnected && !this.disconnectingPromise) {
+        try {
+          await sendStopOnce();
+          return;
+        } catch {
+          if (
+            this.transport.mode !== 'bridge' &&
+            !this.handlingWriteDisconnect &&
+            !this.disconnectingPromise
+          ) {
+            this.handlingWriteDisconnect = true;
+            this.stopSessionId++;
+            this.stopInFlight = null;
+            this.motorNeedsStop = false;
+            this.connectEpoch++;
+            this.queue.reset('停车指令写入失败，已安全断开蓝牙');
+            this.setState('disconnected', '停车指令写入失败，已安全断开蓝牙', true);
+            const teardown = this.transport
+              .disconnect()
+              .catch(() => {})
+              .finally(() => {
+                this.handlingWriteDisconnect = false;
+                if (this.disconnectingPromise === teardown) {
+                  this.disconnectingPromise = null;
+                }
+              });
+            this.disconnectingPromise = teardown;
+          }
+          throw new Error('停车指令写入失败，已中止后续操作');
+        }
+      }
+      throw new Error('停车指令写入失败，已中止后续操作');
+    }
+  }
+
+  async resetRobot(forceStop = false): Promise<void> {
+    if (this.disconnectingPromise) throw new Error('正在断开蓝牙，请稍后重试');
+    if (forceStop || this.isDriving || this.motorNeedsStop) {
+      await this.requireStoppedBeforeControl();
+    } else {
+      this.cancelPulse();
+      this.stopHeartbeat();
+      this.currentMotor = { left: 0, right: 0 };
+      this.queue.dropPendingMotorCommands();
+    }
     this.log('发送复位指令');
     await this.queue.enqueue(encodeResetPayload(), true);
+  }
+
+  async unlockAi(forceStop = false): Promise<void> {
+    if (this.disconnectingPromise) throw new Error('正在断开蓝牙，请稍后重试');
+    if (forceStop || this.isDriving || this.motorNeedsStop) {
+      await this.requireStoppedBeforeControl();
+    } else {
+      this.cancelPulse();
+      this.stopHeartbeat();
+      this.currentMotor = { left: 0, right: 0 };
+      this.queue.dropPendingMotorCommands();
+    }
+    this.log('发送解锁 AI 模式 (0x48)');
+    await this.queue.enqueue(encodeUnlockAiPayload(), true);
+  }
+
+  async openAiChat(roleId = 0, forceStop = false): Promise<void> {
+    if (this.disconnectingPromise) throw new Error('正在断开蓝牙，请稍后重试');
+    if (forceStop || this.isDriving || this.motorNeedsStop) {
+      await this.requireStoppedBeforeControl();
+    } else {
+      this.cancelPulse();
+      this.stopHeartbeat();
+      this.currentMotor = { left: 0, right: 0 };
+      this.queue.dropPendingMotorCommands();
+    }
+    const payload = encodeOpenAiPayload(roleId);
+    this.log(`触发原生 AI 对话 (0x42, 角色=${roleId})`);
+    await this.queue.enqueue(payload, true);
   }
 
   private ensureHeartbeat(): void {

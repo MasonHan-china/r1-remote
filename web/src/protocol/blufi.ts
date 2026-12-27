@@ -158,6 +158,51 @@ export const PRESET_FACES: readonly PresetFace[] = [
       '......###......',
     ],
   },
+  {
+    id: 'music',
+    name: '音符',
+    icon: '🎵',
+    art: [
+      '.....#########.',
+      '.....##.....##.',
+      '.....##.....##.',
+      '.....##.....##.',
+      '...####...####.',
+      '..#####..#####.',
+      '...###....###..',
+      '...............',
+    ],
+  },
+  {
+    id: 'cool',
+    name: '墨镜',
+    icon: '😎',
+    art: [
+      '...............',
+      '.#############.',
+      '..#####.#####..',
+      '..#####.#####..',
+      '...###...###...',
+      '...............',
+      '.....#####.....',
+      '...............',
+    ],
+  },
+  {
+    id: 'wink',
+    name: '眨眼',
+    icon: '😉',
+    art: [
+      '...............',
+      '...##.....#....',
+      '...##......#...',
+      '..........#....',
+      '..#.........#..',
+      '...#.......#...',
+      '....#######....',
+      '...............',
+    ],
+  },
 ] as const;
 
 const encoder = new TextEncoder();
@@ -219,6 +264,17 @@ function toInt8Byte(v: number): number {
 
 export function encodeResetPayload(): Uint8Array {
   return new Uint8Array([OPCODE.RESET]);
+}
+
+export function encodeUnlockAiPayload(): Uint8Array {
+  return new Uint8Array([OPCODE.UNLOCK_AI]);
+}
+
+export function encodeOpenAiPayload(roleId = 0): Uint8Array {
+  if (!Number.isInteger(roleId) || roleId < 0 || roleId > 255) {
+    throw new RangeError(`AI 角色号需为 0..255 整数，收到 ${roleId}`);
+  }
+  return new Uint8Array([OPCODE.OPEN_AI, roleId & 0xff]);
 }
 
 export function encodeMotorPayload(

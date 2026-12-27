@@ -1,12 +1,13 @@
 # 系统架构文档（ARCHITECTURE）
 
-> 状态：Active（Slice 001 + Slice 002 已合入 main，已通过三视角与 Codex 异构审查）
+> 状态：Active（Slice 001 + Slice 002 + Slice 003）
 
 ## 1. 总体分层与职责边界
 ```
 +-----------------------------------------------------------------------+
 |         共享前端 (web/, Vite base:'./' + TS + Capacitor 8 壳)          |
-|    Views: Drive | Voice | Matrix(15x8) | Sequencer | Settings         |
+|    Views: Drive | Voice & AI | Matrix(15x8) | Sequencer | Settings    |
+|    Audio: DanceMusicPlayer (web/src/audio/danceMusic.ts, 离线合成器)   |
 +----------------------------------+------------------------------------+
                                    |
           R1Controller (状态机 + 编排器 + 心跳 + 退后台先停后断)
@@ -38,9 +39,10 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
 - Notify Char (`FF02`): `0000ff02-0000-1000-8000-00805f9b34fb`
 - 传输层帧头（仅由物理 BLE 持有者封装）：`[0x4D, 0x00, seq & 0xFF, payload.length, ...payload]`
   - 每次 BLE 物理连接建立时 `seq = 0`；仅在写入成功后递增 `seq = (seq + 1) & 0xFF`。
-- 业务 Payload 规格（TS 唯一真源，`payload[0]` 必为 opcode，`payload.length <= 255`）：
+- 业务 Payload 规格（TS 唯一真源，`payload[0]` 必为 opcode，`payload.length <= 255`；Mac 桥接白名单仅放行 `0x40`–`0x48` 严格长度校验）：
   - `0x40` 复位：`[0x40]`（1B）
   - `0x41` 电机：`[0x41, int8(left), int8(right)]`（3B，范围 `-100..100`）
+  - `0x42` 开启原生 AI 对话：`[0x42, roleId]`（2B，`roleId` 范围 `0..255`；Mac 桥接白名单严格校验 2 字节）
   - `0x43` 语音：`[0x43, voiceBytes.length, ...voiceBytes, ...textUtf8Bytes]`
     - 协议硬上限：`textUtf8Bytes.length <= 255 - 2 - voiceBytes.length`
     - UI 保守软上限：`textUtf8Bytes.length <= 180`（防范安卓 BLE MTU 247 静默丢包）
@@ -48,6 +50,7 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
   - `0x45` 单点：`[0x45, x, y, on]`（4B）
   - `0x46` 滚动文字：`[0x46, brightness, ...textUtf8Bytes]`（硬上限 `textUtf8Bytes.length <= 253`）
   - `0x47` 自定义 15×8 图案：`[0x47, brightness, ...15Bytes]`（17B；实机验证为列优先、**MSB 顶部**：`bit 7 = 第 0 行`，`bit 0 = 第 7 行`）
+  - `0x48` 解锁原生 AI 模式：`[0x48]`（1B；每次连接后首次唤起 AI 对话前发送，Mac 桥接白名单严格校验 1 字节）
 
 ## 3. 模式判定与缓存策略
 1. **唯一判定顺序（`detectAppMode()`）**：
@@ -83,3 +86,7 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
 6. **局域网访问令牌与物理网卡选择**：
    - `bridge/server.py` 启动生成 6 位随机 `token`，终端打印 `http://<物理局域网IP>:<port>/?token=<token>` 及 ASCII 二维码；
    - 选 IP 优先物理私网段，显式排除 `198.18.0.0/15`（FlClash TUN）、`127.*`、`169.254.*`，支持 `--host` / `--port` 覆盖。
+7. **离线伴舞音频层、原生 AI 竞态防护与全量停机链**：
+   - **单 `AudioContext` + `playToken` + 双级 Gain 隔离**：`web/src/audio/danceMusic.ts`（`DanceMusicPlayer`）全局复用单一 `AudioContext`（仅 `closed` 时重建），在同步点击手势内创建/调用 `resume()`，通过单调递增 `playToken` 杜绝异步 `resume()` 解析后诈尸开播；采用 `idle | preview | program` 互斥状态机与 120ms lookahead 调度（自动夹断大时间跳变），停音时清理定时器并 `stop()` + `disconnect()` 全部活跃音频节点；`masterGain`（启停）与 `duckGain`（`speak` 压低音量至 `0.2`）严格隔离，并持久化 `isDucked` 状态避免异步 `resume()` 解析覆盖已激活 Ducking，`SequenceRunner` 在 `speak` 步骤通过 `try/finally` 必然回调 `onSpeakStateChange(false)`；
+   - **全量停机链必停音乐与电机**：退后台/锁屏（`blur`/`pagehide`/`visibilitychange`/`App.pause`/`appStateChange(false)`）、蓝牙断连、本地/远端急停、手动摇杆/方向键接管、切换 Tab、打开设置抽屉、原生 AI 对话与复位/微动/切设备均统一执行全量停机停音；编排器运行状态与 `main.ts` 均采用 per-run 代次隔离（`activeRun` / `seqRunGen` + `musicToken`），防止旧运行迟到 settle 干扰新节目；
+   - **复位与原生 AI 电机防暴走**：`R1Controller.resetRobot()` 发送 `0x40` 前必先 `ensureStopped(true)` 清空节流/排队非零电机帧并补发 `(0, 0)`；`unlockAi()`、`openAiChat()` 与前端 `btnAiChat`/`btnAiUnlock` 均在发指令前停机并清零心跳，前端以单调递增 `aiFlowEpoch` 守护 `unlockAi()` 与 `150ms` 延时窗口，若期间发生急停、断连、切后台、打开设置抽屉、复位或手动接管则立即取消后续 `0x42` 下发。

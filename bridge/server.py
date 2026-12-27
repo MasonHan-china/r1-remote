@@ -3,7 +3,7 @@
 Architecture & Security guarantees (Gate 1 + Gate 2):
 - Authoritative BluFi seq (0..255) owned exclusively by this BLE holder; reset on connect,
   incremented ONLY after write succeeds.
-- Lightweight opcode & frame-structure whitelist (0x40, 0x41, 0x43..0x47) prevents
+- Lightweight opcode & frame-structure whitelist (0x40..0x48) prevents
   unauthorized commands, out-of-range motor speeds, or malformed 0x41 frames bypassing watchdog.
 - Atomic lock-guarded estop_epoch + estop_until check eliminates TOCTOU races.
 - 600ms motor watchdog + active_driver_id disconnect stop + SIGINT/SIGTERM stop.
@@ -39,7 +39,7 @@ UUID_NOTIFY = "0000ff02-0000-1000-8000-00805f9b34fb"
 DEFAULT_NAME_PREFIX = "小帮R1"
 DEFAULT_CACHED_ADDR: str | None = None
 
-ALLOWED_OPCODES = frozenset({0x40, 0x41, 0x43, 0x44, 0x45, 0x46, 0x47})
+ALLOWED_OPCODES = frozenset({0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48})
 STOP_PAYLOAD = bytes([0x41, 0x00, 0x00])
 MOTOR_WATCHDOG_SEC = 0.6
 ESTOP_COOLDOWN_SEC = 0.5
@@ -65,7 +65,7 @@ def validate_payload(payload: bytes) -> None:
     if op not in ALLOWED_OPCODES:
         raise ValueError(f"不允许的指令操作码: 0x{op:02x}")
 
-    if op in (0x40, 0x44):
+    if op in (0x40, 0x44, 0x48):
         if n != 1:
             raise ValueError(f"指令 0x{op:02x} 必须为 1 字节")
     elif op == 0x41:
@@ -75,6 +75,9 @@ def validate_payload(payload: bytes) -> None:
         right = _to_signed_int8(payload[2])
         if not (-100 <= left <= 100 and -100 <= right <= 100):
             raise ValueError(f"电机速度超出安全范围 -100..100: ({left}, {right})")
+    elif op == 0x42:
+        if n != 2:
+            raise ValueError("AI 对话指令 0x42 必须为 2 字节（含角色号）")
     elif op == 0x43:
         if n < 4:
             raise ValueError("语音指令 0x43 长度不足")
@@ -330,29 +333,57 @@ class R1BridgeCore:
         validate_payload(payload)
         is_motor = payload[0] == 0x41
         is_nonzero_motor = is_motor and (payload[1] != 0 or payload[2] != 0)
+        is_control_interrupt = payload[0] in (0x40, 0x42, 0x48)
 
         # Double-check cooldown BEFORE acquiring lock so a frame submitted during cooldown
         # cannot wait out the lock and execute after estop_until expires.
         if is_nonzero_motor and self.clock() < self.estop_until:
             return
         req_epoch = self._estop_epoch
+        broadcast_estop_source: str | None = None
 
-        async with self._ble_lock:
-            # Atomic lock-guarded cooldown & epoch check eliminates TOCTOU races
-            if is_nonzero_motor and (
-                req_epoch != self._estop_epoch or self.clock() < self.estop_until
-            ):
-                return
+        try:
+            async with self._ble_lock:
+                # Atomic lock-guarded cooldown & epoch check eliminates TOCTOU races
+                if is_nonzero_motor and (
+                    req_epoch != self._estop_epoch or self.clock() < self.estop_until
+                ):
+                    return
 
-            await self._write_payload_unlocked(payload)
+                # If another (or any) client is actively driving when reset/AI command arrives,
+                # atomically stop motors, invalidate stale motor heartbeats, and broadcast estop first.
+                if is_control_interrupt and self.active_driver_id is not None:
+                    self._estop_epoch += 1
+                    self.estop_until = self.clock() + self.estop_cooldown_sec
+                    self.active_driver_id = None
+                    broadcast_estop_source = f"{client_id}_control"
+                    await self._safe_stop_unlocked(
+                        "切换 AI/复位前停车失败，已安全断开蓝牙", raise_on_fail=True
+                    )
+                    self._estop_epoch += 1
+                    self.estop_until = self.clock() + self.estop_cooldown_sec
 
-            if is_nonzero_motor:
-                self.active_driver_id = client_id
-                self._reset_watchdog()
-            elif is_motor:
-                # Normal explicit stop (0, 0) — clears watchdog without starting estop cooldown
-                self.active_driver_id = None
-                self._cancel_watchdog()
+                try:
+                    await self._write_payload_unlocked(payload)
+                finally:
+                    # If this control command interrupted an active driver and the control write itself
+                    # outlasted cooldown, re-advance epoch & refresh cooldown BEFORE releasing lock!
+                    if broadcast_estop_source is not None:
+                        self._estop_epoch += 1
+                        self.estop_until = self.clock() + self.estop_cooldown_sec
+
+                if is_nonzero_motor:
+                    self.active_driver_id = client_id
+                    self._reset_watchdog()
+                elif is_motor:
+                    # Normal explicit stop (0, 0) — clears watchdog without starting estop cooldown
+                    self.active_driver_id = None
+                    self._cancel_watchdog()
+        finally:
+            if broadcast_estop_source is not None:
+                await self.broadcast(
+                    {"type": "emergency_stop", "source": broadcast_estop_source}
+                )
 
     async def emergency_stop(self, source: str) -> None:
         # Advance epoch & cooldown BEFORE acquiring lock so queued motor frames are rejected

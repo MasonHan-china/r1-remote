@@ -593,11 +593,143 @@ input[type='range'] {
   border-color: #bae6fd;
 }
 
+/* Native AI Chat Card */
+.ai-chat-card {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: linear-gradient(180deg, rgba(19, 28, 49, 0.98), rgba(15, 23, 42, 0.98));
+}
+.ai-chat-btn {
+  min-height: 48px;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+}
+
 /* Sequencer */
+.seq-meta-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--cyan);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  white-space: nowrap;
+}
+.seq-safety-hint {
+  font-size: 11px;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  border-radius: 10px;
+  padding: 6px 10px;
+  line-height: 1.45;
+}
+.seq-safety-hint.speaking {
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+.seq-conflict-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  font-size: 12px;
+  color: #fde68a;
+}
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.preset-card:active {
+  transform: scale(0.98);
+}
+.preset-card.active {
+  border-color: var(--cyan);
+  background: rgba(56, 189, 248, 0.12);
+}
+.preset-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.preset-card-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.preset-card-sub {
+  font-size: 11px;
+  color: var(--muted);
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.saved-prog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.saved-prog-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.saved-prog-item.active {
+  border-color: var(--cyan);
+  background: rgba(56, 189, 248, 0.1);
+}
+.saved-prog-load {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  text-align: left;
+  cursor: pointer;
+}
+.saved-prog-load:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .step-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 .step-card {
   display: flex;

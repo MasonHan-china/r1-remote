@@ -93,18 +93,23 @@ en0: flags=8863<UP,BROADCAST> mtu 1500
         # Valid payloads
         validate_payload(bytes([0x40]))
         validate_payload(bytes([0x41, 50, 206]))
+        validate_payload(bytes([0x42, 0]))
+        validate_payload(bytes([0x42, 5]))
         validate_payload(bytes([0x43, 1, 0x61, 0x62]))
         validate_payload(bytes([0x44]))
         validate_payload(bytes([0x45, 14, 7, 1]))
         validate_payload(bytes([0x46, 3, 0x48, 0x69]))
         validate_payload(bytes([0x47, 3]) + bytes(15))
+        validate_payload(bytes([0x48]))
 
         # Disallowed opcodes & empty/oversize payloads
         for bad in (
             b"",
             bytes([0x46, 3]) + b"a" * 254,
-            bytes([0x42, 0x01]),
-            bytes([0x48]),
+            bytes([0x42]),                # 0x42 missing roleId
+            bytes([0x42, 0x01, 0x02]),    # 0x42 must be 2B
+            bytes([0x48, 0x00]),          # 0x48 must be 1B
+            bytes([0x49]),                # unknown opcode
             bytes([0x99]),
             bytes([0x40, 0x00]),          # 0x40 must be 1B
             bytes([0x44, 0x00]),          # 0x44 must be 1B
@@ -337,6 +342,83 @@ class BridgeCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(ble3.disconnect_calls, 1)
         self.assertEqual(core3.seq, 0)
 
+        # 4. Multi-client bridge: phoneB sends 0x42/0x48/0x40 while phoneA is actively driving:
+        #    Bridge MUST atomically stop motors, invalidate stale motor frames, broadcast estop, then send AI/reset!
+        now = [100.0]
+        ble_ai = FakeBleAdapter()
+        core_ai = R1BridgeCore(ble_ai, estop_cooldown_sec=0.5, clock=lambda: now[0])
+        await core_ai.connect_ble()
+        events_ai: list[dict] = []
+
+        async def record_ai(msg: dict):
+            events_ai.append(msg)
+
+        core_ai.register_client("phoneA", record_ai)
+        core_ai.register_client("phoneB", record_ai)
+
+        await core_ai.send_payload("phoneA", bytes([0x41, 50, 50]))
+        await core_ai.send_payload("phoneB", bytes([0x42, 0]))
+        # Stale heartbeat from phoneA during 500ms cooldown MUST be dropped!
+        await core_ai.send_payload("phoneA", bytes([0x41, 50, 50]))
+        self.assertEqual([f[4:] for f in ble_ai.frames], [bytes([0x41, 50, 50]), bytes([0x41, 0, 0]), bytes([0x42, 0])])
+        self.assertTrue(any(e.get("type") == "emergency_stop" for e in events_ai))
+        self.assertIsNone(core_ai.active_driver_id)
+        await core_ai.shutdown()
+
+        # 5. If STOP fails twice before 0x42/0x40, bridge MUST safe-disconnect BLE and NEVER send 0x42!
+        ble_fail = FakeBleAdapter()
+        core_fail = R1BridgeCore(ble_fail, estop_cooldown_sec=0.5, clock=lambda: now[0])
+        await core_fail.connect_ble()
+        events_fail: list[dict] = []
+
+        async def record_fail(msg: dict):
+            events_fail.append(msg)
+
+        core_fail.register_client("phoneA", record_fail)
+        await core_fail.send_payload("phoneA", bytes([0x41, 50, 50]))
+        ble_fail.always_fail_write = True
+        with self.assertRaises(RuntimeError):
+            await core_fail.send_payload("phoneB", bytes([0x42, 0]))
+        self.assertFalse(ble_fail.is_connected)
+        self.assertFalse(any(f[4:5] == bytes([0x42]) for f in ble_fail.frames))
+        self.assertTrue(any(e.get("type") == "emergency_stop" for e in events_fail))
+        await core_fail.shutdown()
+
+        # 6. Slow control write (0x42 > 500ms cooldown) MUST still drop stale heartbeat queued during 0x42!
+        t_slow = [0.0]
+        started_0x42 = asyncio.Event()
+        release_0x42 = asyncio.Event()
+
+        class SlowControlBle(FakeBleAdapter):
+            async def write_frame(self, frame: bytes) -> None:
+                if frame[4] == 0x42:
+                    started_0x42.set()
+                    await release_0x42.wait()
+                await super().write_frame(frame)
+
+        ble_slow = SlowControlBle()
+        core_slow = R1BridgeCore(ble_slow, estop_cooldown_sec=0.5, clock=lambda: t_slow[0])
+        await core_slow.connect_ble()
+        events_slow: list[dict] = []
+
+        async def record_slow(msg: dict):
+            events_slow.append(msg)
+
+        core_slow.register_client("A", record_slow)
+        await core_slow.send_payload("A", bytes([0x41, 50, 50]))
+        ctrl_task = asyncio.create_task(core_slow.send_payload("B", bytes([0x42, 0])))
+        await started_0x42.wait()
+        # Advance clock past 500ms while 0x42 is still writing, then queue stale heartbeat from A
+        t_slow[0] = 0.6
+        stale_motor = asyncio.create_task(core_slow.send_payload("A", bytes([0x41, 50, 50])))
+        await asyncio.sleep(0)
+        release_0x42.set()
+        await asyncio.gather(ctrl_task, stale_motor)
+        self.assertEqual([f[4:] for f in ble_slow.frames], [bytes([0x41, 50, 50]), bytes([0x41, 0, 0]), bytes([0x42, 0])])
+        self.assertIsNone(core_slow.active_driver_id)
+        self.assertTrue(any(e.get("type") == "emergency_stop" for e in events_slow))
+        await core_slow.shutdown()
+
     async def test_write_timeout_disconnects_ble_and_shutdown_sends_stop(self):
         ble = FakeBleAdapter(hang_write=True)
         core = R1BridgeCore(ble, write_timeout_sec=0.05)
@@ -434,7 +516,7 @@ class BridgeHttpWsTests(AioHTTPTestCase):
                     break
             self.assertFalse(ack_bad["ok"])
 
-            await ws1.send_json({"id": "badop", "type": "payload", "hex": "48"})
+            await ws1.send_json({"id": "badop", "type": "payload", "hex": "99"})
             self.assertFalse((await ws1.receive_json())["ok"])
 
             await ws1.send_json({"id": "r2", "type": "payload", "hex": "46034869"})

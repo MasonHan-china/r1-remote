@@ -1,4 +1,9 @@
 import './styles.css';
+import {
+  DanceMusicPlayer,
+  MUSIC_TRACKS,
+  type MusicTrackId,
+} from './audio/danceMusic';
 import { R1Controller } from './controller/r1Controller';
 import {
   asciiToGrid,
@@ -14,32 +19,47 @@ import {
   VOICES,
 } from './protocol/blufi';
 import {
+  BUILTIN_PROGRAM_LIST,
   BUILTIN_PROGRAMS,
   directionToMotor,
+  estimateSequenceDurationSec,
   SequenceRunner,
   type MoveDirection,
   type SequenceStep,
 } from './sequencer/runner';
 import {
   DEFAULT_PHRASES,
+  loadAiRoleId,
   loadCustomPhrases,
   loadMatrixCalibration,
   loadMatrixGrid,
   loadMotorCalibration,
   loadNativeAutoConnect,
   loadReleaseBleOnBackground,
+  loadSavedPrograms,
+  loadSequenceMeta,
   loadSequenceSteps,
   loadSpeed,
   loadVoice,
+  makeUniqueCopyName,
+  MAX_PROGRAM_NAME_LEN,
+  MAX_SAVED_PROGRAMS,
+  MAX_SEQUENCE_STEPS,
+  sanitizeProgramName,
+  sanitizeSteps,
+  saveAiRoleId,
   saveCustomPhrases,
   saveMatrixCalibration,
   saveMatrixGrid,
   saveMotorCalibration,
   saveNativeAutoConnect,
   saveReleaseBleOnBackground,
+  saveSavedPrograms,
+  saveSequenceMeta,
   saveSequenceSteps,
   saveSpeed,
   saveVoice,
+  type SavedProgram,
 } from './storage/prefs';
 import {
   BridgeTransport,
@@ -99,6 +119,7 @@ async function bootstrap() {
     matrixCalibration: loadMatrixCalibration(),
   });
   const runner = new SequenceRunner();
+  const danceMusic = new DanceMusicPlayer();
 
   // App UI State
   let activePhoneTab: TabKey = 'drive';
@@ -110,8 +131,20 @@ async function bootstrap() {
   let matrixBrightness = 3; // Aligns with PRD §3.3 and blufi.ts default
   let matrixGrid = loadMatrixGrid();
   let seqSteps: SequenceStep[] = loadSequenceSteps();
+  const initialSeqMeta = loadSequenceMeta();
+  let seqName = initialSeqMeta.name;
+  let seqBgmId: MusicTrackId = initialSeqMeta.bgmId;
+  let savedPrograms: SavedProgram[] = loadSavedPrograms();
+  let pendingOverwriteName: string | null = null;
   let activeSeqIndex: number | null = null;
+  let seqRunGen = 0;
+  let seqSpeaking = false;
   let addStepType: AddStepKind | null = null;
+  let aiRoleId = loadAiRoleId();
+  let aiUnlockedThisConn = false;
+  let aiTurnCount = 0;
+  let aiBusy = false;
+  let aiFlowEpoch = 0;
   let logs: string[] = [];
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let joystickHandle: JoystickHandle | null = null;
@@ -206,7 +239,7 @@ async function bootstrap() {
         <!-- RIGHT COLUMN (TABLET) / OTHER TABS (PHONE) -->
         <div class="right-column">
           <div class="tablet-tabs">
-            <button class="tablet-tab-btn active" data-rtab="voice">🗣️ 语音说话</button>
+            <button class="tablet-tab-btn active" data-rtab="voice">🗣️ 说话与AI</button>
             <button class="tablet-tab-btn" data-rtab="matrix">✨ 15×8 点阵</button>
             <button class="tablet-tab-btn" data-rtab="seq">🧩 简易编排</button>
           </div>
@@ -214,6 +247,24 @@ async function bootstrap() {
           <div class="right-panels">
             <!-- VOICE PANEL -->
             <section class="panel" data-tab="voice" id="panel-voice">
+              <div class="card ai-chat-card">
+                <div class="card-header">
+                  <span class="card-title">🤖 小帮 R1 原生 AI 对话（免按机身按键）</span>
+                  <span class="seq-meta-badge" id="ai-status-badge">待唤起</span>
+                </div>
+                <button class="btn btn-primary ai-chat-btn" id="btn-ai-chat">🎙️ 开始 AI 对话</button>
+                <div class="row" style="flex-wrap:wrap">
+                  <div class="chip-grid" id="ai-role-chips" style="flex:1"></div>
+                </div>
+                <div class="row">
+                  <button class="btn btn-sm" style="flex:1" id="btn-ai-unlock">🔓 仅解锁 AI (0x48)</button>
+                  <button class="btn btn-sm btn-outline-danger" style="flex:1" id="btn-ai-exit">⏹ 退出/复位 (0x40)</button>
+                </div>
+                <div class="hint" id="ai-chat-hint">
+                  点上方按钮即可远程让小车开启收音（首次自动解锁 0x48 再发 0x42），直接对着小车说话即可；听完回答再点一次继续下一句。需小车已连家里 Wi-Fi，不同角色号可按实机效果切换。
+                </div>
+              </div>
+
               <div class="card">
                 <div class="card-header">
                   <span class="card-title">让小帮 R1 说话</span>
@@ -279,16 +330,50 @@ async function bootstrap() {
             <section class="panel" data-tab="seq" id="panel-seq">
               <div class="card">
                 <div class="card-header">
-                  <span class="card-title">简易编程编排</span>
-                  <div class="row">
-                    <button class="btn btn-sm" id="btn-load-greet">🌟 打招呼</button>
-                    <button class="btn btn-sm" id="btn-load-dance">💃 扭扭舞</button>
-                  </div>
+                  <span class="card-title">简易编程与舞蹈编排</span>
+                  <span class="seq-meta-badge" id="seq-summary-badge">0 步 · 约 0s</span>
                 </div>
 
                 <div class="row">
                   <button class="btn btn-primary" style="flex:1" id="btn-run-seq">▶ 运行节目</button>
                   <button class="btn btn-danger" id="btn-abort-seq" disabled>⏹ 中止并急停</button>
+                </div>
+
+                <div class="row">
+                  <select class="select-input" id="seq-bgm-select" aria-label="伴舞背景音乐">
+                    ${MUSIC_TRACKS.map((t) => `<option value="${t.id}">${t.icon} ${t.name}${t.bpm ? ` (${t.bpm} BPM)` : ''}</option>`).join('')}
+                  </select>
+                  <button class="btn btn-sm" id="btn-preview-bgm">🎵 试听</button>
+                </div>
+
+                <div class="seq-safety-hint" id="seq-safety-hint">
+                  ⚠️ 长舞请放地面空旷处，勿放高桌面；伴舞音乐由本机扬声器离线播放，小车说话时自动压低音量。
+                </div>
+
+                <div class="row">
+                  <input class="text-input" id="seq-name-input" maxlength="${MAX_PROGRAM_NAME_LEN}" placeholder="给当前编排起个名字，如：周末扭扭舞" />
+                  <button class="btn btn-primary btn-sm" id="btn-save-program">💾 保存节目</button>
+                </div>
+                <div id="seq-conflict-host"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title">📂 快捷载入 · 内置全套舞蹈预设</span>
+                  <span class="hint">点击即载入</span>
+                </div>
+                <div class="preset-grid" id="builtin-presets-grid"></div>
+
+                <div class="card-header" style="margin-top:4px">
+                  <span class="card-title" id="saved-programs-title">⭐ 我保存的节目 (0/${MAX_SAVED_PROGRAMS})</span>
+                </div>
+                <div class="saved-prog-list" id="saved-programs-list"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <span class="card-title">动作步骤编辑</span>
+                  <button class="btn btn-sm btn-outline-danger" id="btn-clear-seq">清空步骤</button>
                 </div>
 
                 <div class="step-list" id="seq-list"></div>
@@ -299,7 +384,6 @@ async function bootstrap() {
                   <button class="btn btn-sm" data-add="face">+ 表情</button>
                   <button class="btn btn-sm" data-add="text">+ 滚字</button>
                   <button class="btn btn-sm" data-add="wait">+ 等待</button>
-                  <button class="btn btn-sm btn-outline-danger" id="btn-clear-seq">清空步骤</button>
                 </div>
 
                 <div id="seq-add-host"></div>
@@ -427,6 +511,12 @@ async function bootstrap() {
   const ttsInput = document.getElementById('tts-input') as HTMLTextAreaElement;
   const ttsBytesEl = document.getElementById('tts-bytes')!;
   const btnSpeak = document.getElementById('btn-speak') as HTMLButtonElement;
+  const btnAiChat = document.getElementById('btn-ai-chat') as HTMLButtonElement;
+  const btnAiUnlock = document.getElementById('btn-ai-unlock') as HTMLButtonElement;
+  const btnAiExit = document.getElementById('btn-ai-exit') as HTMLButtonElement;
+  const aiRoleChipsEl = document.getElementById('ai-role-chips')!;
+  const aiStatusBadge = document.getElementById('ai-status-badge')!;
+  const aiChatHint = document.getElementById('ai-chat-hint')!;
   const voiceChipsEl = document.getElementById('voice-chips')!;
   const phraseChipsEl = document.getElementById('phrase-chips')!;
   const brightnessSlider = document.getElementById('brightness-slider') as HTMLInputElement;
@@ -436,13 +526,30 @@ async function bootstrap() {
   const matrixGridEl = document.getElementById('matrix-grid')!;
   const seqListEl = document.getElementById('seq-list')!;
   const seqAddHost = document.getElementById('seq-add-host')!;
+  const seqSummaryBadge = document.getElementById('seq-summary-badge')!;
+  const seqBgmSelect = document.getElementById('seq-bgm-select') as HTMLSelectElement;
+  const btnPreviewBgm = document.getElementById('btn-preview-bgm') as HTMLButtonElement;
+  const seqSafetyHint = document.getElementById('seq-safety-hint')!;
+  const seqNameInput = document.getElementById('seq-name-input') as HTMLInputElement;
+  const btnSaveProgram = document.getElementById('btn-save-program') as HTMLButtonElement;
+  const seqConflictHost = document.getElementById('seq-conflict-host')!;
+  const builtinPresetsGrid = document.getElementById('builtin-presets-grid')!;
+  const savedProgramsTitle = document.getElementById('saved-programs-title')!;
+  const savedProgramsList = document.getElementById('saved-programs-list')!;
   const btnRunSeq = document.getElementById('btn-run-seq') as HTMLButtonElement;
   const btnAbortSeq = document.getElementById('btn-abort-seq') as HTMLButtonElement;
-  const btnLoadGreet = document.getElementById('btn-load-greet') as HTMLButtonElement;
-  const btnLoadDance = document.getElementById('btn-load-dance') as HTMLButtonElement;
   const btnClearSeq = document.getElementById('btn-clear-seq') as HTMLButtonElement;
   const drawerBackdrop = document.getElementById('drawer-backdrop')!;
   const logBox = document.getElementById('log-box')!;
+
+  const stopAllMusic = () => {
+    danceMusic.stop();
+  };
+  const stopPreviewMusicOnly = () => {
+    if (danceMusic.mode === 'preview') {
+      danceMusic.stop();
+    }
+  };
 
   // Sync tabs across phone & tablet breakpoints
   function syncTabs() {
@@ -474,6 +581,9 @@ async function bootstrap() {
           void controller.drive(0, 0).catch(() => {});
         }
       }
+      if (activePhoneTab === 'seq' && nextTab !== 'seq') {
+        stopLocalActivityOnly();
+      }
       activePhoneTab = nextTab;
       if (activePhoneTab !== 'drive') activeTabletRightTab = activePhoneTab;
       syncTabs();
@@ -481,7 +591,11 @@ async function bootstrap() {
   });
   document.querySelectorAll<HTMLButtonElement>('.tablet-tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      activeTabletRightTab = btn.dataset.rtab as Exclude<TabKey, 'drive'>;
+      const nextRight = btn.dataset.rtab as Exclude<TabKey, 'drive'>;
+      if (activeTabletRightTab === 'seq' && nextRight !== 'seq') {
+        stopLocalActivityOnly();
+      }
+      activeTabletRightTab = nextRight;
       activePhoneTab = activeTabletRightTab;
       syncTabs();
     });
@@ -563,7 +677,12 @@ async function bootstrap() {
     prevRenderedState = state;
     renderConnectionState();
     if (state === 'disconnected') {
+      aiFlowEpoch++;
+      stopAllMusic();
       resetDriveControl();
+      aiUnlockedThisConn = false;
+      aiTurnCount = 0;
+      syncAiControls();
       if (runner.isRunning) {
         // Already disconnected: do NOT emit ghost estop or extra drive(0,0)
         runner.abort({ stopRobot: false, emitEstop: false });
@@ -580,6 +699,8 @@ async function bootstrap() {
     }
   });
   controller.onEmergencyStop((_source, isSelf) => {
+    aiFlowEpoch++;
+    stopAllMusic();
     resetDriveControl();
     motorReadout.textContent = '当前速度：左 0 / 右 0（已急停）';
     if (runner.isRunning) {
@@ -595,6 +716,8 @@ async function bootstrap() {
   // Connect / Disconnect button (CRITICAL: Web Bluetooth must keep sync call into requestDevice)
   btnConnect.addEventListener('click', () => {
     if (controller.state === 'connected') {
+      aiFlowEpoch++;
+      stopAllMusic();
       resetDriveControl();
       if (runner.isRunning) {
         runner.abort({ stopRobot: false, emitEstop: false });
@@ -615,6 +738,8 @@ async function bootstrap() {
 
   // Emergency stop buttons + lifecycle dead-man's switch
   const triggerEstop = async (source = 'local') => {
+    aiFlowEpoch++;
+    stopAllMusic();
     resetDriveControl();
     if (runner.isRunning) {
       // triggerEstop itself dispatches emergencyStop below; avoid duplicate stop/estop from runner
@@ -642,8 +767,10 @@ async function bootstrap() {
     .getElementById('btn-estop-tablet')!
     .addEventListener('click', () => void triggerEstop('local'));
 
-  // Lifecycle stop & native background release (shares single idempotent ensureStopped() promise!)
+  // Lifecycle stop & native background release (ALWAYS stop preview & program music FIRST!)
   const stopLocalActivityOnly = () => {
+    aiFlowEpoch++;
+    stopAllMusic();
     const active = controller.isDriving || runner.isRunning;
     resetDriveControl();
     if (!active) return;
@@ -697,10 +824,16 @@ async function bootstrap() {
 
   // Drive helpers (manual takeover aborts active sequencer so tablet dual-hand never fights)
   function sendDrive(left: number, right: number) {
+    if (left !== 0 || right !== 0) {
+      aiFlowEpoch++;
+    }
     if ((left !== 0 || right !== 0) && runner.isRunning) {
+      stopAllMusic();
       runner.abort({ stopRobot: false, emitEstop: false });
       syncSeqButtons();
       showToast('已手动接管，编排已中止');
+    } else if (left !== 0 || right !== 0) {
+      stopPreviewMusicOnly();
     }
     motorReadout.textContent = `当前速度：左 ${left} / 右 ${right}`;
     if (controller.state !== 'connected') return;
@@ -818,6 +951,144 @@ async function bootstrap() {
   speedSlider.addEventListener('input', () => updateSpeedUI(Number(speedSlider.value)));
   document.querySelectorAll<HTMLButtonElement>('.speed-pill').forEach((p) => {
     p.addEventListener('click', () => updateSpeedUI(Number(p.dataset.speed)));
+  });
+
+  // Native AI Dialogue Panel (0x48 unlock + 0x42 open AI chat, hands-free remote trigger)
+  const AI_ROLE_IDS = [0, 1, 2, 3, 4, 5] as const;
+
+  function syncAiControls() {
+    btnAiChat.disabled = aiBusy;
+    btnAiUnlock.disabled = aiBusy;
+    btnAiExit.disabled = aiBusy;
+    btnRunSeq.disabled = runner.isRunning || aiBusy || seqSteps.length === 0;
+    if (aiBusy) {
+      btnAiChat.textContent = '⏳ 正在唤起 AI 对话...';
+    } else if (aiTurnCount > 0) {
+      btnAiChat.textContent = `🎙️ 继续下一句（角色 ${aiRoleId}）`;
+    } else {
+      btnAiChat.textContent = `🎙️ 开始 AI 对话（角色 ${aiRoleId}）`;
+    }
+    aiStatusBadge.textContent =
+      aiTurnCount > 0
+        ? `已唤起 ${aiTurnCount} 轮`
+        : aiUnlockedThisConn
+          ? '已解锁 AI'
+          : '待唤起';
+  }
+
+  function renderAiRoleChips() {
+    aiRoleChipsEl.innerHTML = AI_ROLE_IDS.map(
+      (id) =>
+        `<button class="chip ${id === aiRoleId ? 'active' : ''}" data-ai-role="${id}">角色 ${id}</button>`
+    ).join('');
+    aiRoleChipsEl.querySelectorAll<HTMLButtonElement>('[data-ai-role]').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (aiBusy) return;
+        aiRoleId = Number(b.dataset.aiRole);
+        saveAiRoleId(aiRoleId);
+        renderAiRoleChips();
+        syncAiControls();
+      });
+    });
+  }
+
+  btnAiChat.addEventListener('click', async () => {
+    if (controller.state !== 'connected') {
+      showToast('请先连接小帮 R1', true);
+      return;
+    }
+    if (aiBusy) return;
+    const myAiEpoch = ++aiFlowEpoch;
+    const wasSeqRunning = runner.isRunning;
+    stopAllMusic();
+    resetDriveControl();
+    if (wasSeqRunning) {
+      runner.abort({ stopRobot: false, emitEstop: false });
+      syncSeqButtons();
+    }
+    aiBusy = true;
+    syncAiControls();
+    try {
+      const forceStop = controller.isDriving || wasSeqRunning;
+      if (!aiUnlockedThisConn) {
+        await controller.unlockAi(forceStop);
+        if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+        await new Promise<void>((res) => setTimeout(res, 150));
+        if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+        aiUnlockedThisConn = true;
+        await controller.openAiChat(aiRoleId, false);
+      } else {
+        await controller.openAiChat(aiRoleId, forceStop);
+      }
+      if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+      aiTurnCount++;
+      aiChatHint.textContent = `已远程唤起小帮 R1 收音（角色 ${aiRoleId}）—— 请直接对着小车说话！听完回答后再点上方按钮继续下一句。`;
+      showToast(`已开启小车 AI 对话（角色 ${aiRoleId}）`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      aiBusy = false;
+      syncAiControls();
+    }
+  });
+
+  btnAiUnlock.addEventListener('click', async () => {
+    if (controller.state !== 'connected') {
+      showToast('请先连接小帮 R1', true);
+      return;
+    }
+    if (aiBusy) return;
+    const myAiEpoch = ++aiFlowEpoch;
+    const wasSeqRunning = runner.isRunning;
+    stopAllMusic();
+    resetDriveControl();
+    if (wasSeqRunning) {
+      runner.abort({ stopRobot: false, emitEstop: false });
+      syncSeqButtons();
+    }
+    aiBusy = true;
+    syncAiControls();
+    try {
+      await controller.unlockAi(controller.isDriving || wasSeqRunning);
+      if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+      aiUnlockedThisConn = true;
+      showToast('已发送解锁 AI 模式 (0x48)');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      aiBusy = false;
+      syncAiControls();
+    }
+  });
+
+  btnAiExit.addEventListener('click', async () => {
+    if (controller.state !== 'connected') {
+      showToast('请先连接小帮 R1', true);
+      return;
+    }
+    if (aiBusy) return;
+    aiFlowEpoch++;
+    stopAllMusic();
+    resetDriveControl();
+    if (runner.isRunning) {
+      runner.abort({ stopRobot: false, emitEstop: false });
+      syncSeqButtons();
+    }
+    aiBusy = true;
+    syncAiControls();
+    try {
+      await controller.resetRobot();
+      aiUnlockedThisConn = false;
+      aiTurnCount = 0;
+      aiChatHint.textContent =
+        '已退出对话并复位小车。点上方「开始 AI 对话」可随时再次远程唤起收音。';
+      showToast('已退出 AI 对话并复位小车');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      aiBusy = false;
+      syncAiControls();
+    }
   });
 
   // Voice panel
@@ -1061,7 +1332,21 @@ async function bootstrap() {
     backward: '后退',
     left: '原地左转',
     right: '原地右转',
+    arc_left: '左弧滑步',
+    arc_right: '右弧滑步',
   };
+
+  function musicTrackLabel(id: MusicTrackId): string {
+    const t = MUSIC_TRACKS.find((x) => x.id === id) ?? MUSIC_TRACKS[0];
+    return `${t.icon} ${t.name}`;
+  }
+
+  function persistSeqDraft() {
+    if (!saveSequenceSteps(seqSteps)) {
+      showToast('本机存储空间不足，部分步骤可能未保存', true);
+    }
+    saveSequenceMeta({ name: seqName, bgmId: seqBgmId });
+  }
 
   function stepSummary(s: SequenceStep): { title: string; sub: string } {
     if (s.type === 'move') {
@@ -1093,26 +1378,226 @@ async function bootstrap() {
     return { title: `⏱️ 等待 ${s.durationSec}s`, sub: '暂停节奏' };
   }
 
+  function syncMusicControls() {
+    const running = runner.isRunning;
+    const previewing = danceMusic.mode === 'preview';
+    seqBgmSelect.value = seqBgmId;
+    seqBgmSelect.disabled = running;
+    btnPreviewBgm.disabled = running || seqBgmId === 'none';
+    btnPreviewBgm.textContent = previewing ? '⏹ 停试听' : '🎵 试听';
+    btnPreviewBgm.classList.toggle('btn-outline-danger', previewing);
+
+    seqSafetyHint.classList.toggle('speaking', running && seqSpeaking);
+    seqSafetyHint.textContent =
+      running && seqSpeaking
+        ? '🗣️ 正在等待小车说话（伴舞已自动压低音量；若无声请确认 R1 已连 Wi-Fi）'
+        : '⚠️ 长舞请放地面空旷处，勿放高桌面；伴舞音乐由本机扬声器离线播放，小车说话时自动压低音量。';
+  }
+
+  danceMusic.onStateChange(() => syncMusicControls());
+
+  function renderSaveConflict() {
+    if (!pendingOverwriteName) {
+      seqConflictHost.innerHTML = '';
+      return;
+    }
+    seqConflictHost.innerHTML = `
+      <div class="seq-conflict-bar">
+        <span>已存在同名节目「<strong>${escapeHtml(pendingOverwriteName)}</strong>」：</span>
+        <button class="btn btn-primary btn-sm" id="btn-conflict-overwrite">覆盖更新</button>
+        <button class="btn btn-sm" id="btn-conflict-copy">另存副本</button>
+        <button class="btn btn-sm" id="btn-conflict-cancel">取消</button>
+      </div>
+    `;
+    document.getElementById('btn-conflict-overwrite')!.addEventListener('click', () => {
+      if (pendingOverwriteName) commitSaveProgram(pendingOverwriteName, 'overwrite');
+    });
+    document.getElementById('btn-conflict-copy')!.addEventListener('click', () => {
+      if (pendingOverwriteName) commitSaveProgram(pendingOverwriteName, 'copy');
+    });
+    document.getElementById('btn-conflict-cancel')!.addEventListener('click', () => {
+      pendingOverwriteName = null;
+      renderSaveConflict();
+    });
+  }
+
+  function commitSaveProgram(rawName: string, modeOpt: 'overwrite' | 'copy' | 'new') {
+    const cleanSteps = sanitizeSteps(seqSteps);
+    if (cleanSteps.length === 0) {
+      showToast('当前编排为空，请先添加步骤或载入预设', true);
+      return;
+    }
+    const baseName = sanitizeProgramName(rawName);
+    if (!baseName) {
+      showToast('请先输入节目名称', true);
+      return;
+    }
+
+    const existingIdx = savedPrograms.findIndex((p) => p.name === baseName);
+    let finalName = baseName;
+    let nextList = savedPrograms.slice();
+
+    if (modeOpt === 'overwrite' && existingIdx >= 0) {
+      nextList[existingIdx] = {
+        ...nextList[existingIdx],
+        name: finalName,
+        bgmId: seqBgmId,
+        steps: cleanSteps.map((s) => ({ ...s, id: makeStepId() })),
+        updatedAt: Date.now(),
+      };
+    } else {
+      if (nextList.length >= MAX_SAVED_PROGRAMS) {
+        showToast(`最多保存 ${MAX_SAVED_PROGRAMS} 套节目，请先删除不需要的旧节目`, true);
+        return;
+      }
+      if (modeOpt === 'copy' || existingIdx >= 0) {
+        finalName = makeUniqueCopyName(
+          baseName,
+          nextList.map((p) => p.name)
+        );
+      }
+      nextList.unshift({
+        id: `prog_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        name: finalName,
+        bgmId: seqBgmId,
+        steps: cleanSteps.map((s) => ({ ...s, id: makeStepId() })),
+        updatedAt: Date.now(),
+      });
+    }
+
+    if (!saveSavedPrograms(nextList)) {
+      showToast('保存失败：本机存储空间已满，请先清理部分旧节目', true);
+      return;
+    }
+    savedPrograms = loadSavedPrograms();
+    seqName = finalName;
+    seqNameInput.value = seqName;
+    pendingOverwriteName = null;
+    persistSeqDraft();
+    renderSaveConflict();
+    renderProgramLibrary();
+    showToast(modeOpt === 'overwrite' ? `已覆盖保存「${finalName}」` : `已保存节目「${finalName}」`);
+  }
+
+  function loadProgramIntoEditor(name: string, bgmId: MusicTrackId, steps: readonly SequenceStep[]) {
+    if (runner.isRunning) return;
+    stopPreviewMusicOnly();
+    seqSteps = steps.map((s) => ({ ...s, id: makeStepId() }));
+    seqName = sanitizeProgramName(name) || '我的编排';
+    seqBgmId = bgmId;
+    seqNameInput.value = seqName;
+    pendingOverwriteName = null;
+    persistSeqDraft();
+    renderSaveConflict();
+    renderProgramLibrary();
+    renderSeqList();
+    syncMusicControls();
+    const sec = estimateSequenceDurationSec(seqSteps);
+    showToast(`已载入「${seqName}」（约 ${sec}s · ${musicTrackLabel(seqBgmId)}）`);
+  }
+
+  function renderProgramLibrary() {
+    const running = runner.isRunning;
+
+    builtinPresetsGrid.innerHTML = BUILTIN_PROGRAM_LIST.map((p) => {
+      const sec = Math.round(estimateSequenceDurationSec(p.steps));
+      const isActive = seqName === p.name && seqBgmId === p.bgmId;
+      return `
+        <button class="preset-card ${isActive ? 'active' : ''}" data-builtin-id="${escapeHtml(p.id)}" ${running ? 'disabled' : ''}>
+          <span class="preset-card-title">${escapeHtml(p.icon)} ${escapeHtml(p.name)}</span>
+          <span class="preset-card-sub">约 ${sec}s · ${escapeHtml(musicTrackLabel(p.bgmId))}</span>
+        </button>
+      `;
+    }).join('');
+
+    builtinPresetsGrid.querySelectorAll<HTMLButtonElement>('[data-builtin-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = BUILTIN_PROGRAMS[btn.dataset.builtinId!];
+        if (!preset) return;
+        loadProgramIntoEditor(preset.name, preset.bgmId, preset.steps);
+      });
+    });
+
+    savedProgramsTitle.textContent = `⭐ 我保存的节目 (${savedPrograms.length}/${MAX_SAVED_PROGRAMS})`;
+    if (savedPrograms.length === 0) {
+      savedProgramsList.innerHTML = `<div class="hint" style="padding:4px 2px">还没有保存的节目，调好步骤后点上方「💾 保存节目」即可加入快捷载入。</div>`;
+      return;
+    }
+
+    savedProgramsList.innerHTML = savedPrograms
+      .map((p) => {
+        const sec = Math.round(estimateSequenceDurationSec(p.steps));
+        const isActive = seqName === p.name && seqBgmId === p.bgmId;
+        return `
+          <div class="saved-prog-item ${isActive ? 'active' : ''}">
+            <button class="saved-prog-load" data-saved-load="${escapeHtml(p.id)}" ${running ? 'disabled' : ''}>
+              <span class="preset-card-title">📁 ${escapeHtml(p.name)}</span>
+              <span class="preset-card-sub">${p.steps.length} 步 · 约 ${sec}s · ${escapeHtml(musicTrackLabel(p.bgmId))}</span>
+            </button>
+            <button class="btn btn-sm btn-outline-danger" data-saved-del="${escapeHtml(p.id)}" ${running ? 'disabled' : ''} aria-label="删除节目">删除</button>
+          </div>
+        `;
+      })
+      .join('');
+
+    savedProgramsList.querySelectorAll<HTMLButtonElement>('[data-saved-load]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const found = savedPrograms.find((p) => p.id === btn.dataset.savedLoad);
+        if (!found) return;
+        loadProgramIntoEditor(found.name, found.bgmId, found.steps);
+      });
+    });
+    savedProgramsList.querySelectorAll<HTMLButtonElement>('[data-saved-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (runner.isRunning) return;
+        const target = savedPrograms.find((p) => p.id === btn.dataset.savedDel);
+        if (!target) return;
+        const nextList = savedPrograms.filter((p) => p.id !== target.id);
+        if (!saveSavedPrograms(nextList)) {
+          showToast('删除失败，请稍后重试', true);
+          return;
+        }
+        savedPrograms = loadSavedPrograms();
+        if (pendingOverwriteName === target.name) {
+          pendingOverwriteName = null;
+          renderSaveConflict();
+        }
+        renderProgramLibrary();
+        showToast(`已删除「${target.name}」`);
+      });
+    });
+  }
+
   function syncSeqButtons() {
     const running = runner.isRunning;
-    btnRunSeq.disabled = running || seqSteps.length === 0;
+    const totalSec = estimateSequenceDurationSec(seqSteps);
+    seqSummaryBadge.textContent = `${seqSteps.length} 步 · 约 ${totalSec}s`;
+    btnRunSeq.disabled = running || aiBusy || seqSteps.length === 0;
     btnAbortSeq.disabled = !running;
-    btnLoadGreet.disabled = running;
-    btnLoadDance.disabled = running;
+    btnSaveProgram.disabled = running || seqSteps.length === 0;
+    seqNameInput.disabled = running;
     btnClearSeq.disabled = running;
     document.querySelectorAll<HTMLButtonElement>('#seq-toolbar [data-add]').forEach((b) => {
-      b.disabled = running;
+      b.disabled = running || seqSteps.length >= MAX_SEQUENCE_STEPS;
     });
-    if (running && addStepType !== null) {
-      addStepType = null;
-      renderAddStepForm();
+    if (running) {
+      if (addStepType !== null) {
+        addStepType = null;
+        renderAddStepForm();
+      }
+      if (pendingOverwriteName !== null) {
+        pendingOverwriteName = null;
+        renderSaveConflict();
+      }
     }
+    syncMusicControls();
+    renderProgramLibrary();
   }
 
   function renderSeqList() {
     const running = runner.isRunning;
     if (seqSteps.length === 0) {
-      seqListEl.innerHTML = `<div class="hint" style="text-align:center;padding:12px">还没有动作步骤，点下方按钮添加，或载入内置示例节目。</div>`;
+      seqListEl.innerHTML = `<div class="hint" style="text-align:center;padding:12px">还没有动作步骤，点下方按钮添加，或从上方快捷载入一套舞蹈预设。</div>`;
       syncSeqButtons();
       return;
     }
@@ -1136,13 +1621,18 @@ async function bootstrap() {
       })
       .join('');
 
+    if (activeSeqIndex !== null) {
+      const runningCard = seqListEl.querySelector<HTMLElement>('.step-card.running');
+      runningCard?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+
     seqListEl.querySelectorAll<HTMLButtonElement>('[data-move-up]').forEach((b) => {
       b.addEventListener('click', () => {
         if (runner.isRunning) return;
         const idx = Number(b.dataset.moveUp);
         if (idx <= 0) return;
         [seqSteps[idx - 1], seqSteps[idx]] = [seqSteps[idx], seqSteps[idx - 1]];
-        saveSequenceSteps(seqSteps);
+        persistSeqDraft();
         renderSeqList();
       });
     });
@@ -1152,7 +1642,7 @@ async function bootstrap() {
         const idx = Number(b.dataset.moveDn);
         if (idx >= seqSteps.length - 1) return;
         [seqSteps[idx], seqSteps[idx + 1]] = [seqSteps[idx + 1], seqSteps[idx]];
-        saveSequenceSteps(seqSteps);
+        persistSeqDraft();
         renderSeqList();
       });
     });
@@ -1161,7 +1651,7 @@ async function bootstrap() {
         if (runner.isRunning) return;
         const idx = Number(b.dataset.delStep);
         seqSteps.splice(idx, 1);
-        saveSequenceSteps(seqSteps);
+        persistSeqDraft();
         renderSeqList();
       });
     });
@@ -1183,13 +1673,15 @@ async function bootstrap() {
                 <option value="backward">后退</option>
                 <option value="left">原地左转</option>
                 <option value="right">原地右转</option>
+                <option value="arc_left">左弧滑步</option>
+                <option value="arc_right">右弧滑步</option>
               </select>
             </label>
             <label class="field-item"><span>速度(20-100)</span>
-              <input class="text-input" id="add-move-speed" type="number" min="25" max="100" value="${maxSpeed}" />
+              <input class="text-input" id="add-move-speed" type="number" min="20" max="100" value="${maxSpeed}" />
             </label>
             <label class="field-item"><span>持续(秒)</span>
-              <input class="text-input" id="add-move-dur" type="number" step="0.1" min="0.1" max="10" value="0.6" />
+              <input class="text-input" id="add-move-dur" type="number" step="0.1" min="0.1" max="10" value="0.5" />
             </label>
           </div>
           <div class="row">
@@ -1199,6 +1691,10 @@ async function bootstrap() {
         </div>
       `;
       document.getElementById('btn-confirm-add')!.addEventListener('click', () => {
+        if (seqSteps.length >= MAX_SEQUENCE_STEPS) {
+          showToast(`单个节目最多 ${MAX_SEQUENCE_STEPS} 个步骤`, true);
+          return;
+        }
         const dir = (document.getElementById('add-move-dir') as HTMLSelectElement)
           .value as MoveDirection;
         const spd = Number((document.getElementById('add-move-speed') as HTMLInputElement).value);
@@ -1208,9 +1704,9 @@ async function bootstrap() {
           type: 'move',
           direction: dir,
           speed: Math.max(20, Math.min(100, Math.round(spd || 55))),
-          durationSec: Math.max(0.1, Math.min(10, Number((dur || 0.6).toFixed(1)))),
+          durationSec: Math.max(0.1, Math.min(10, Number((dur || 0.5).toFixed(2)))),
         });
-        saveSequenceSteps(seqSteps);
+        persistSeqDraft();
         addStepType = null;
         renderAddStepForm();
         renderSeqList();
@@ -1245,6 +1741,10 @@ async function bootstrap() {
         waitEl.value = String(estimateSpeakDurationSec(txtEl.value));
       });
       document.getElementById('btn-confirm-add')!.addEventListener('click', () => {
+        if (seqSteps.length >= MAX_SEQUENCE_STEPS) {
+          showToast(`单个节目最多 ${MAX_SEQUENCE_STEPS} 个步骤`, true);
+          return;
+        }
         const text = txtEl.value.trim();
         if (!text) {
           showToast('台词不能为空', true);
@@ -1262,7 +1762,7 @@ async function bootstrap() {
           Math.min(30, Number.isFinite(parsedWait) && parsedWait > 0 ? parsedWait : estimateSpeakDurationSec(text))
         );
         seqSteps.push({ id: makeStepId(), type: 'speak', text, voice, waitSec });
-        saveSequenceSteps(seqSteps);
+        persistSeqDraft();
         addStepType = null;
         renderAddStepForm();
         renderSeqList();
@@ -1280,9 +1780,13 @@ async function bootstrap() {
         </div>
       `;
       document.getElementById('btn-confirm-add')!.addEventListener('click', () => {
+        if (seqSteps.length >= MAX_SEQUENCE_STEPS) {
+          showToast(`单个节目最多 ${MAX_SEQUENCE_STEPS} 个步骤`, true);
+          return;
+        }
         const faceId = (document.getElementById('add-face-id') as HTMLSelectElement).value;
         seqSteps.push({ id: makeStepId(), type: 'face', faceId, brightness: matrixBrightness });
-        saveSequenceSteps(seqSteps);
+        persistSeqDraft();
         addStepType = null;
         renderAddStepForm();
         renderSeqList();
@@ -1305,6 +1809,10 @@ async function bootstrap() {
         </div>
       `;
       document.getElementById('btn-confirm-add')!.addEventListener('click', () => {
+        if (seqSteps.length >= MAX_SEQUENCE_STEPS) {
+          showToast(`单个节目最多 ${MAX_SEQUENCE_STEPS} 个步骤`, true);
+          return;
+        }
         const message = (document.getElementById('add-text-msg') as HTMLInputElement).value.trim();
         if (!message) {
           showToast('滚动文字不能为空', true);
@@ -1326,7 +1834,7 @@ async function bootstrap() {
           brightness: matrixBrightness,
           waitSec,
         });
-        saveSequenceSteps(seqSteps);
+        persistSeqDraft();
         addStepType = null;
         renderAddStepForm();
         renderSeqList();
@@ -1344,13 +1852,17 @@ async function bootstrap() {
         </div>
       `;
       document.getElementById('btn-confirm-add')!.addEventListener('click', () => {
+        if (seqSteps.length >= MAX_SEQUENCE_STEPS) {
+          showToast(`单个节目最多 ${MAX_SEQUENCE_STEPS} 个步骤`, true);
+          return;
+        }
         const dur = Number((document.getElementById('add-wait-sec') as HTMLInputElement).value);
         seqSteps.push({
           id: makeStepId(),
           type: 'wait',
-          durationSec: Math.max(0.2, Math.min(20, Number((dur || 1).toFixed(1)))),
+          durationSec: Math.max(0.1, Math.min(20, Number((dur || 1).toFixed(2)))),
         });
-        saveSequenceSteps(seqSteps);
+        persistSeqDraft();
         addStepType = null;
         renderAddStepForm();
         renderSeqList();
@@ -1362,53 +1874,137 @@ async function bootstrap() {
     });
   }
 
+  seqNameInput.value = seqName;
+  seqNameInput.addEventListener('input', () => {
+    seqName = sanitizeProgramName(seqNameInput.value);
+    pendingOverwriteName = null;
+    renderSaveConflict();
+    saveSequenceMeta({ name: seqName, bgmId: seqBgmId });
+  });
+
+  seqBgmSelect.addEventListener('change', () => {
+    if (runner.isRunning) return;
+    const nextBgm = seqBgmSelect.value as MusicTrackId;
+    const wasPreviewing = danceMusic.mode === 'preview';
+    seqBgmId = nextBgm;
+    saveSequenceMeta({ name: seqName, bgmId: seqBgmId });
+    if (wasPreviewing) {
+      if (seqBgmId === 'none') {
+        danceMusic.stop();
+      } else {
+        danceMusic.start(seqBgmId, 'preview');
+      }
+    }
+    syncMusicControls();
+    renderProgramLibrary();
+  });
+
+  btnPreviewBgm.addEventListener('click', () => {
+    if (runner.isRunning) return;
+    if (danceMusic.mode === 'preview') {
+      danceMusic.stop();
+      return;
+    }
+    if (seqBgmId === 'none') {
+      showToast('请先选择一首伴舞音乐');
+      return;
+    }
+    const token = danceMusic.start(seqBgmId, 'preview');
+    if (!token) {
+      showToast('当前环境不支持 Web Audio 播放', true);
+    }
+  });
+
+  btnSaveProgram.addEventListener('click', () => {
+    if (runner.isRunning) return;
+    const name = sanitizeProgramName(seqNameInput.value || seqName);
+    if (!name) {
+      showToast('请先在左侧输入节目名称', true);
+      seqNameInput.focus();
+      return;
+    }
+    if (seqSteps.length === 0) {
+      showToast('当前编排为空，请先添加步骤或载入预设', true);
+      return;
+    }
+    const exists = savedPrograms.some((p) => p.name === name);
+    if (exists) {
+      pendingOverwriteName = name;
+      renderSaveConflict();
+      return;
+    }
+    commitSaveProgram(name, 'new');
+  });
+
   document.querySelectorAll<HTMLButtonElement>('#seq-toolbar [data-add]').forEach((b) => {
     b.addEventListener('click', () => {
       if (runner.isRunning) return;
+      if (seqSteps.length >= MAX_SEQUENCE_STEPS) {
+        showToast(`单个节目最多 ${MAX_SEQUENCE_STEPS} 个步骤`, true);
+        return;
+      }
       addStepType = b.dataset.add as AddStepKind;
       renderAddStepForm();
     });
   });
-  btnLoadGreet.addEventListener('click', () => {
-    if (runner.isRunning) return;
-    seqSteps = BUILTIN_PROGRAMS.greet_hello.steps.map((s) => ({ ...s, id: makeStepId() }));
-    saveSequenceSteps(seqSteps);
-    renderSeqList();
-    showToast('已载入「帮帮号打招呼」');
-  });
-  btnLoadDance.addEventListener('click', () => {
-    if (runner.isRunning) return;
-    seqSteps = BUILTIN_PROGRAMS.happy_dance.steps.map((s) => ({ ...s, id: makeStepId() }));
-    saveSequenceSteps(seqSteps);
-    renderSeqList();
-    showToast('已载入「开心扭扭舞」');
-  });
   btnClearSeq.addEventListener('click', () => {
     if (runner.isRunning) return;
     seqSteps = [];
-    saveSequenceSteps(seqSteps);
+    persistSeqDraft();
     renderSeqList();
   });
   btnRunSeq.addEventListener('click', async () => {
+    if (aiBusy) return;
     if (controller.state !== 'connected') {
       showToast('请先连接小帮 R1', true);
       return;
     }
+    const cleanSteps = sanitizeSteps(seqSteps);
+    if (cleanSteps.length === 0) {
+      showToast('没有可执行的有效步骤', true);
+      return;
+    }
+    aiFlowEpoch++;
+    const myRunGen = ++seqRunGen;
+    // Synchronously unlock & start AudioContext inside user click gesture (Android WebView autoplay requirement)
+    const musicToken = seqBgmId !== 'none' ? danceMusic.start(seqBgmId, 'program') : 0;
+    if (seqBgmId === 'none') {
+      stopAllMusic();
+    }
     try {
-      const promise = runner.run(seqSteps, controller, (idx) => {
-        activeSeqIndex = idx;
-        renderSeqList();
+      const promise = runner.run(cleanSteps, controller, {
+        onStepChange: (idx) => {
+          if (myRunGen !== seqRunGen) return;
+          activeSeqIndex = idx;
+          renderSeqList();
+        },
+        onSpeakStateChange: (speaking) => {
+          if (myRunGen !== seqRunGen) return;
+          seqSpeaking = speaking;
+          if (musicToken) {
+            danceMusic.setDucked(speaking, musicToken);
+          }
+          syncMusicControls();
+        },
       });
       syncSeqButtons();
       const result = await promise;
-      if (result === 'completed') {
+      if (myRunGen === seqRunGen && result === 'completed') {
         showToast('节目运行完成！');
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
+      if (myRunGen === seqRunGen) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
     } finally {
-      activeSeqIndex = null;
-      renderSeqList();
+      if (musicToken && danceMusic.currentToken === musicToken) {
+        danceMusic.stop();
+      }
+      if (myRunGen === seqRunGen) {
+        seqSpeaking = false;
+        activeSeqIndex = null;
+        renderSeqList();
+      }
     }
   });
   btnAbortSeq.addEventListener('click', () => void triggerEstop('local'));
@@ -1461,6 +2057,7 @@ async function bootstrap() {
       return;
     }
     if (pulseBusy) return;
+    stopAllMusic();
     if (runner.isRunning) {
       runner.abort({ stopRobot: false, emitEstop: false });
       syncSeqButtons();
@@ -1486,12 +2083,18 @@ async function bootstrap() {
       showToast('请先连接小帮 R1', true);
       return;
     }
+    aiFlowEpoch++;
+    stopAllMusic();
+    resetDriveControl();
     if (runner.isRunning) {
       runner.abort({ stopRobot: false, emitEstop: false });
       syncSeqButtons();
     }
     try {
       await controller.resetRobot();
+      aiUnlockedThisConn = false;
+      aiTurnCount = 0;
+      syncAiControls();
       showToast('已发送复位指令');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '复位失败', true);
@@ -1519,6 +2122,7 @@ async function bootstrap() {
   const switchNativeDevice = async (opts: { acceptAllDevices?: boolean }) => {
     if (controller.state === 'connecting' || controller.isDisconnecting) return;
     drawerBackdrop.classList.remove('open');
+    stopAllMusic();
     // Stop & safely disconnect old R1 BEFORE picking/switching device so old robot cannot keep moving!
     if (controller.state === 'connected') {
       resetDriveControl();
@@ -1553,6 +2157,7 @@ async function bootstrap() {
     }
     // Web Bluetooth: MUST keep synchronous user gesture chain into requestDevice()
     drawerBackdrop.classList.remove('open');
+    stopAllMusic();
     resetDriveControl();
     if (runner.isRunning) {
       runner.abort({ stopRobot: false, emitEstop: false });
@@ -1569,10 +2174,17 @@ async function bootstrap() {
   });
 
   document.getElementById('btn-settings')!.addEventListener('click', () => {
-    // Stop active manual driving before opening modal drawer so robot cannot keep moving behind overlay
-    if (controller.isDriving) {
-      resetDriveControl();
-      void controller.drive(0, 0).catch(() => {});
+    aiFlowEpoch++;
+    stopAllMusic();
+    const wasRunning = runner.isRunning;
+    const wasDriving = controller.isDriving;
+    if (wasRunning) {
+      runner.abort({ stopRobot: false, emitEstop: false });
+      syncSeqButtons();
+    }
+    resetDriveControl();
+    if (wasDriving || wasRunning) {
+      void controller.ensureStopped(true).catch(() => {});
     }
     drawerBackdrop.classList.add('open');
   });
@@ -1588,6 +2200,8 @@ async function bootstrap() {
   renderConnectionState();
   renderDriveControl();
   updateSpeedUI(maxSpeed);
+  renderAiRoleChips();
+  syncAiControls();
   updateTtsCounter();
   renderVoices();
   renderPhrases();

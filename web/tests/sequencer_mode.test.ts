@@ -1,7 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { VALID_MUSIC_TRACK_IDS } from '../src/audio/danceMusic';
 import { R1Controller } from '../src/controller/r1Controller';
-import { bytesToHex } from '../src/protocol/blufi';
-import { SequenceRunner, type SequenceStep } from '../src/sequencer/runner';
+import {
+  asciiToGrid,
+  bytesToHex,
+  encodeBitmapPayload,
+  encodeOpenAiPayload,
+  encodeUnlockAiPayload,
+  MATRIX_COLS,
+  MATRIX_ROWS,
+  PRESET_FACES,
+} from '../src/protocol/blufi';
+import {
+  BUILTIN_PROGRAM_LIST,
+  directionToMotor,
+  estimateSequenceDurationSec,
+  SequenceRunner,
+  type SequenceStep,
+} from '../src/sequencer/runner';
 import { detectAppMode } from '../src/transport/modeDetect';
 import type { R1Transport } from '../src/transport/types';
 
@@ -174,6 +190,178 @@ describe('SequenceRunner integrated with real R1Controller (Bridge mode)', () =>
     await vi.advanceTimersByTimeAsync(250);
     expect(await run2P).toBe('completed');
     expect(estopCalls).toBe(0);
+  });
+
+  it('runs all 6 built-in presets end-to-end with floor-safe bounds, validates arc_left/arc_right, and verifies all 9 preset faces', async () => {
+    expect(BUILTIN_PROGRAM_LIST.length).toBe(6);
+    const dances = BUILTIN_PROGRAM_LIST.filter((p) => p.id !== 'greet_hello');
+    expect(dances.length).toBe(5);
+
+    for (const p of BUILTIN_PROGRAM_LIST) {
+      const est = estimateSequenceDurationSec(p.steps);
+      if (p.id !== 'greet_hello') {
+        expect(est).toBeGreaterThanOrEqual(30);
+        expect(p.bgmId).not.toBe('none');
+      }
+      expect(VALID_MUSIC_TRACK_IDS.has(p.bgmId)).toBe(true);
+      // Open-loop floor safety: forward/backward/arc single step <= 0.6s & speed <= 55
+      for (const s of p.steps) {
+        if (
+          s.type === 'move' &&
+          (s.direction === 'forward' ||
+            s.direction === 'backward' ||
+            s.direction === 'arc_left' ||
+            s.direction === 'arc_right')
+        ) {
+          expect(s.durationSec).toBeLessThanOrEqual(0.6);
+          expect(s.speed).toBeLessThanOrEqual(55);
+        }
+      }
+
+      // Actually execute EVERY built-in preset end-to-end through SequenceRunner + R1Controller
+      const runMock = createBridgeMock();
+      const runCtrl = new R1Controller(runMock, { heartbeatMs: 200, motorIntervalMs: 50 });
+      const runSeq = new SequenceRunner();
+      const runP = runSeq.run(p.steps, runCtrl);
+      await vi.advanceTimersByTimeAsync((est + 5) * 1000);
+      expect(await runP).toBe('completed');
+      expect(runMock.estopSent()).toBe(0);
+      expect(runCtrl.isDriving).toBe(false);
+    }
+
+    expect(directionToMotor('arc_left', 50)).toEqual({ left: 18, right: 50 });
+    expect(directionToMotor('arc_right', 50)).toEqual({ left: 50, right: 18 });
+
+    // All 9 preset faces (including music, cool, wink) are exact 8x15 and encode to 17B
+    expect(PRESET_FACES.length).toBe(9);
+    for (const face of PRESET_FACES) {
+      expect(face.art.length).toBe(MATRIX_ROWS);
+      for (const row of face.art) {
+        expect(row.length).toBe(MATRIX_COLS);
+      }
+      const payload = encodeBitmapPayload(asciiToGrid(face.art), 4);
+      expect(payload.length).toBe(17);
+      expect(payload[0]).toBe(0x47);
+    }
+  });
+
+  it('restores onSpeakStateChange(false) on completion, abort & error, and enforces motor-stop before 0x48/0x42/0x40', async () => {
+    const mock = createBridgeMock();
+    const ctrl = new R1Controller(mock, { heartbeatMs: 200, motorIntervalMs: 100 });
+    const runner = new SequenceRunner();
+
+    // 1. Normal completion
+    const normalStates: boolean[] = [];
+    const okP = runner.run(
+      [{ id: 'sp0', type: 'speak', text: '跳舞啦！', voice: 'longhua_v2', waitSec: 1.0 }],
+      ctrl,
+      { onSpeakStateChange: (s) => normalStates.push(s) }
+    );
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(await okP).toBe('completed');
+    expect(normalStates).toEqual([true, false]);
+
+    // 2. Mid-speak abort
+    const abortStates: boolean[] = [];
+    const abortP = runner.run(
+      [{ id: 'sp1', type: 'speak', text: '跳舞啦！', voice: 'longhua_v2', waitSec: 3.0 }],
+      ctrl,
+      { onSpeakStateChange: (s) => abortStates.push(s) }
+    );
+    await vi.advanceTimersByTimeAsync(200);
+    expect(abortStates).toEqual([true]);
+    runner.abort({ stopRobot: false, emitEstop: false });
+    expect(await abortP).toBe('aborted');
+    expect(abortStates).toEqual([true, false]);
+
+    // 3. Speak rejection -> still restores false AND triggers estop
+    const errMock = createBridgeMock({ failOnOpcode: 0x43 });
+    const errCtrl = new R1Controller(errMock);
+    const errStates: boolean[] = [];
+    await expect(
+      runner.run(
+        [{ id: 'sp2', type: 'speak', text: '失败测试', voice: 'longhua_v2', waitSec: 1.0 }],
+        errCtrl,
+        { onSpeakStateChange: (s) => errStates.push(s) }
+      )
+    ).rejects.toThrow('simulated step error');
+    expect(errStates).toEqual([true, false]);
+    expect(errMock.estopSent()).toBe(1);
+
+    // 4. Native AI protocol encoding & bounds
+    expect(bytesToHex(encodeUnlockAiPayload())).toBe('48');
+    expect(bytesToHex(encodeOpenAiPayload(0))).toBe('4200');
+    expect(bytesToHex(encodeOpenAiPayload(5))).toBe('4205');
+    expect(() => encodeOpenAiPayload(-1)).toThrow(RangeError);
+    expect(() => encodeOpenAiPayload(256)).toThrow(RangeError);
+    expect(() => encodeOpenAiPayload(1.5)).toThrow(RangeError);
+
+    // 5. unlockAi() stops active motor + drops throttled pending motor BEFORE sending 0x48, then openAiChat sends 0x42
+    await ctrl.drive(50, 50);
+    const throttledMotor = ctrl.drive(70, 70); // queued in pendingMotor
+    await ctrl.unlockAi();
+    await throttledMotor;
+    await ctrl.openAiChat(2);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ctrl.isDriving).toBe(false);
+    expect(mock.sent.slice(-3)).toEqual(['410000', '48', '4202']);
+    expect(mock.sent.some((h) => h === '414646')).toBe(false);
+
+    // 6. resetRobot() also stops active motor + drops throttled pending motor BEFORE sending 0x40
+    await ctrl.drive(55, 55);
+    const throttledBeforeReset = ctrl.drive(80, 80);
+    await ctrl.resetRobot();
+    await throttledBeforeReset;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ctrl.isDriving).toBe(false);
+    expect(mock.sent.slice(-2)).toEqual(['410000', '40']);
+    expect(mock.sent.some((h) => h === '415050')).toBe(false);
+
+    // 7. If STOP write fails twice, unlockAi / openAiChat / resetRobot MUST abort, disconnect BLE, and NEVER send 48/42/40!
+    for (const op of ['unlockAi', 'openAiChat', 'resetRobot'] as const) {
+      let connected = true;
+      let disconnects = 0;
+      const trace: string[] = [];
+      const failStopTransport: R1Transport = {
+        mode: 'web-bluetooth',
+        get isConnected() {
+          return connected;
+        },
+        deviceName: '小帮R1-FAILSTOP',
+        canEmergencyStop: () => connected,
+        async connect() {
+          connected = true;
+        },
+        async disconnect() {
+          disconnects++;
+          connected = false;
+        },
+        async sendPayload(payload) {
+          const hex = bytesToHex(payload);
+          if (hex === '410000') {
+            trace.push('STOP_FAIL');
+            throw new Error('GATT stop write failed');
+          }
+          trace.push(hex);
+        },
+        async sendEmergencyStop() {},
+        onNotify: () => () => {},
+        onDisconnect: () => () => {},
+        onEmergencyStop: () => () => {},
+      };
+      const failCtrl = new R1Controller(failStopTransport, { heartbeatMs: 200 });
+      await failCtrl.connect();
+      await failCtrl.drive(50, 50);
+      // Even after a failed joystick-release drive(0, 0) sets isDriving=false, motorNeedsStop stays true!
+      await failCtrl.drive(0, 0);
+      expect(failCtrl.isDriving).toBe(false);
+      await expect(
+        op === 'openAiChat' ? failCtrl.openAiChat(0) : failCtrl[op]()
+      ).rejects.toThrow('停车指令写入失败');
+      expect(trace).toEqual(['413232', 'STOP_FAIL', 'STOP_FAIL', 'STOP_FAIL']);
+      expect(disconnects).toBe(1);
+      expect(failCtrl.state).toBe('disconnected');
+    }
   });
 });
 
