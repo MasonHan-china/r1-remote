@@ -1,6 +1,6 @@
 # Slice 002 — 独立安卓 APK（Capacitor 8 + 原生蓝牙自动回连 + 云端构建）
 
-- 状态：Gate 2 Passed（Codex 异构复审 PASS，Critical 0 · Important 0；合入 main 并执行云端编包 Gate 3/4）
+- 状态：Completed（Gate 1–4 全部通过，正式签名 APK 已由 GitHub Actions 云端编包并下载核验交付）
 - 对应分支：`feat/002-android-apk-native-ble`
 - 创建日期：2026-12-27
 
@@ -35,5 +35,5 @@
 ## 5. 门禁与审查签核
 - [x] Gate 1：Codex 方案对抗讨论完成并吸收全部 4 Critical + 4 Important
 - [x] Gate 2：全量单测（前端 34/34 + 后端 13/13）+ 构建 + `cap sync` + `gitleaks` 0 泄露 + Codex 独立代码审查 PASS（Critical 0 · Important 0）
-- [ ] Gate 3：GitHub Actions 云端编包全绿 + `apksigner` 与合并 Manifest 校验通过
-- [ ] Gate 4：下载最终 APK 交付至本机并核验完整性
+- [x] Gate 3：GitHub Actions 云端编包全绿（Run `#52073822883`，3m9s）+ `apksigner` v2 签名与证书 SHA-256 校验通过 + `apkanalyzer` 成品 APK Manifest 权限核验通过 + GitHub Pages `HTTP/2 200` 零回归
+- [x] Gate 4：下载最终正式签名包 `dist-apk/r1-remote-android.apk`（3.0 MB）至本机并核验完整性与 SHA-256
