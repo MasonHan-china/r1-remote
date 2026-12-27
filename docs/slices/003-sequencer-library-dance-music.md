@@ -1,6 +1,6 @@
 # Slice 003 — 编排节目保存/快捷载入 + 全套长时舞蹈预设 + 手机/平板离线伴舞音乐
 
-- 状态：Gate 3 Passed（三视角审查 + Codex 异构终审 PASS + 双视口浏览器验真通过，合入 main 并执行云端重编签名 APK）
+- 状态：Completed（Gate 1–4 全部通过，新版正式签名 APK 已由 GitHub Actions 编译并下载核验交付）
 - 对应分支：`feat/003-sequencer-library-dance-music`
 - 创建日期：2026-12-27
 
@@ -62,4 +62,4 @@
 - [x] Gate 1：方案只读对抗审查完成（已吸收 5 Critical + 4 Important）+ 用户已确认（含授权审完合入并出新版 APK）
 - [x] Gate 2：全量单测（前端 42/42 + 后端 13/13）+ 构建 + `cap sync` + `gitleaks` 0 泄露 + 三视角审查 + Codex 异构终审 PASS（Critical 0 · Important 0）
 - [x] Gate 3：双视口浏览器 UI 验证通过（390×844 手机竖屏 + 1024×768 平板横屏，0 控制台报错、0 横向溢出，保存/覆盖/另存副本/刷新持久化/删除/试听/6 套预设/9 表情/原生 AI 角色切换全通过）
-- [ ] Gate 4：按用户授权合入主干、推送触发云端重新编包并下载最新签名 APK
+- [x] Gate 4：已合入 `main`（`438476c`），GitHub Actions 云端编包全绿（Run `#52083097627`，1m41s，`apksigner` v2 + SHA-256 + `apkanalyzer` 权限校验全通过），GitHub Pages 同步更新 `HTTP/2 200`，已下载并核验最新正式签名包 `dist-apk/r1-remote-android.apk`（3.1 MB）
