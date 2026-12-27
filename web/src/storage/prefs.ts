@@ -18,6 +18,8 @@ const KEYS = {
   SPEED: 'r1_speed_v1',
   GRID: 'r1_matrix_grid_v1',
   STEPS: 'r1_seq_steps_v1',
+  AUTO_CONNECT: 'r1_native_auto_connect_v1',
+  RELEASE_ON_BG: 'r1_native_release_bg_v1',
 } as const;
 
 export const DEFAULT_PHRASES = [
@@ -176,4 +178,22 @@ export function loadSequenceSteps(): SequenceStep[] {
 
 export function saveSequenceSteps(steps: SequenceStep[]): void {
   safeSave(KEYS.STEPS, steps);
+}
+
+export function loadNativeAutoConnect(): boolean {
+  const v = safeLoad<unknown>(KEYS.AUTO_CONNECT, true);
+  return typeof v === 'boolean' ? v : true;
+}
+
+export function saveNativeAutoConnect(enabled: boolean): void {
+  safeSave(KEYS.AUTO_CONNECT, Boolean(enabled));
+}
+
+export function loadReleaseBleOnBackground(): boolean {
+  const v = safeLoad<unknown>(KEYS.RELEASE_ON_BG, true);
+  return typeof v === 'boolean' ? v : true;
+}
+
+export function saveReleaseBleOnBackground(enabled: boolean): void {
+  safeSave(KEYS.RELEASE_ON_BG, Boolean(enabled));
 }

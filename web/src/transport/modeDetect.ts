@@ -1,11 +1,22 @@
 import type { AppMode } from './types';
 
 export interface ModeDetectEnv {
+  isCapacitorNative: boolean;
   protocol: string;
   isSecureContext: boolean;
   hasWebBluetooth: boolean;
   fetchFn?: typeof fetch;
   healthTimeoutMs?: number;
+}
+
+function detectCapacitorNativeRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  try {
+    return Boolean(cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform());
+  } catch {
+    return false;
+  }
 }
 
 export async function probeBridgeHealth(
@@ -33,6 +44,13 @@ export async function probeBridgeHealth(
 }
 
 export async function detectAppMode(env?: Partial<ModeDetectEnv>): Promise<AppMode> {
+  // MUST check native Capacitor runtime FIRST: Android Capacitor WebView runs on https://localhost
+  // where navigator.bluetooth does not exist and PWA SW must never be registered.
+  const isCapacitorNative = env?.isCapacitorNative ?? detectCapacitorNativeRuntime();
+  if (isCapacitorNative) {
+    return 'capacitor-ble';
+  }
+
   const protocol = env?.protocol ?? (typeof location !== 'undefined' ? location.protocol : 'http:');
   const isSecureContext =
     env?.isSecureContext ?? (typeof window !== 'undefined' ? window.isSecureContext : false);

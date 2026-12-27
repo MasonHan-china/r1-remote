@@ -7,3 +7,7 @@ dist/
 *.log
 .env
 .env.*
+*.p12
+*.jks
+*.keystore
+dist-apk/

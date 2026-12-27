@@ -7,14 +7,10 @@ import {
   UUID_WRITE,
   wrapBlufiFrame,
 } from '../protocol/blufi';
+import { UserCancelError } from './errors';
 import type { ConnectOptions, R1Transport, TransportWriteOptions } from './types';
 
-export class UserCancelError extends Error {
-  constructor(message = '已取消选择蓝牙设备') {
-    super(message);
-    this.name = 'UserCancelError';
-  }
-}
+export { UserCancelError };
 
 export interface BluetoothCharacteristicLike {
   readonly properties?: {

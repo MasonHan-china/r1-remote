@@ -1,4 +1,5 @@
 import { encodeStopPayload } from '../protocol/blufi';
+import { TransportTimeoutError } from './errors';
 import type { TransportWriteOptions } from './types';
 
 export type LowLevelWriter = (
@@ -37,6 +38,7 @@ export class CommandQueue {
   private motorTimer: ReturnType<typeof setTimeout> | null = null;
   private lastMotorSentAt = 0;
   private inFlight = false;
+  private sessionGen = 0;
 
   constructor(writer: LowLevelWriter, options: CommandQueueOptions = {}) {
     this.writer = writer;
@@ -159,6 +161,8 @@ export class CommandQueue {
   }
 
   reset(reason = '连接已重置'): void {
+    // Advance sessionGen so any stale in-flight write resolving/rejecting later never fires onWriteError
+    this.sessionGen++;
     this.clearPendingMotor(new Error(reason));
     const pending = this.normalQueue.splice(0);
     for (const task of pending) {
@@ -207,7 +211,7 @@ export class CommandQueue {
         this.writer(payload, opts),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            reject(new Error(`BLE 写入超时（>${this.writeTimeoutMs}ms）`));
+            reject(new TransportTimeoutError(`BLE 写入超时（>${this.writeTimeoutMs}ms）`));
           }, this.writeTimeoutMs);
         }),
       ]);
@@ -245,19 +249,23 @@ export class CommandQueue {
     if (!nextTask) return;
 
     this.inFlight = true;
+    const mySession = this.sessionGen;
     try {
       await this.writeWithTimeout(nextTask.payload, {
         reliable: nextTask.reliable,
         emergency: nextTask.emergency,
       });
-      if (isMotor) {
+      if (isMotor && mySession === this.sessionGen) {
         this.lastMotorSentAt = this.now();
       }
       nextTask.resolve();
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       nextTask.reject(error);
-      this.onWriteError?.(error);
+      // Only notify controller if this error belongs to the CURRENT active session
+      if (mySession === this.sessionGen) {
+        this.onWriteError?.(error);
+      }
     } finally {
       this.inFlight = false;
       this.schedulePump();

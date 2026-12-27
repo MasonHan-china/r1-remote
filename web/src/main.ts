@@ -26,6 +26,8 @@ import {
   loadMatrixCalibration,
   loadMatrixGrid,
   loadMotorCalibration,
+  loadNativeAutoConnect,
+  loadReleaseBleOnBackground,
   loadSequenceSteps,
   loadSpeed,
   loadVoice,
@@ -33,6 +35,8 @@ import {
   saveMatrixCalibration,
   saveMatrixGrid,
   saveMotorCalibration,
+  saveNativeAutoConnect,
+  saveReleaseBleOnBackground,
   saveSequenceSteps,
   saveSpeed,
   saveVoice,
@@ -43,6 +47,7 @@ import {
   stripBridgeTokenFromUrl,
 } from './transport/bridgeClient';
 import { detectAppMode } from './transport/modeDetect';
+import { NativeBleTransport } from './transport/nativeBle';
 import type { AppMode, R1Transport } from './transport/types';
 import { WebBluetoothTransport } from './transport/webBluetooth';
 import { mountVirtualJoystick, type JoystickHandle } from './ui/joystick';
@@ -79,13 +84,15 @@ async function bootstrap() {
         .then((regs) => Promise.all(regs.map((r) => r.unregister())))
         .catch(() => {});
     }
-  } else if ('serviceWorker' in navigator && window.isSecureContext) {
-    // Register Service Worker ONLY on secure non-bridge context (Gate 1 I1)
+  } else if (mode === 'web-bluetooth' && 'serviceWorker' in navigator && window.isSecureContext) {
+    // Register Service Worker ONLY on pure web PWA mode (NEVER inside Capacitor native APK!)
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
   const bridgeTransport = mode === 'bridge' ? new BridgeTransport() : null;
-  const transport: R1Transport = bridgeTransport ?? new WebBluetoothTransport();
+  const nativeTransport = mode === 'capacitor-ble' ? new NativeBleTransport() : null;
+  const transport: R1Transport =
+    nativeTransport ?? bridgeTransport ?? new WebBluetoothTransport();
 
   const controller = new R1Controller(transport, {
     motorCalibration: loadMotorCalibration(),
@@ -110,6 +117,9 @@ async function bootstrap() {
   let joystickHandle: JoystickHandle | null = null;
   let resetDpadFn: (() => void) | null = null;
   let pulseBusy = false;
+  let nativeAutoConnect = loadNativeAutoConnect();
+  let releaseBleOnBg = loadReleaseBleOnBackground();
+  let bgReleasePending = false;
 
   function showToast(msg: string, isError = false) {
     let el = document.querySelector<HTMLElement>('.toast');
@@ -128,6 +138,7 @@ async function bootstrap() {
   }
 
   function modeLabel(): string {
+    if (mode === 'capacitor-ble') return '原生蓝牙';
     if (mode === 'bridge') return 'Mac 桥接';
     if (mode === 'web-bluetooth') return '蓝牙直连';
     return '需 HTTPS/桥接';
@@ -350,6 +361,26 @@ async function bootstrap() {
 
         <div class="card">
           <span class="card-title">3. 设备工具与排障</span>
+          ${
+            mode === 'capacitor-ble'
+              ? `
+          <div class="hint" id="native-remembered-info">上次记住的设备：无</div>
+          <label class="toggle-row">
+            <span>启动时自动回连上次设备</span>
+            <input type="checkbox" id="opt-native-auto" />
+          </label>
+          <label class="toggle-row">
+            <span>切后台立即释放蓝牙（方便手机/平板换手）</span>
+            <input type="checkbox" id="opt-native-bg-release" />
+          </label>
+          <div class="row" style="flex-wrap:wrap">
+            <button class="btn btn-sm" id="btn-native-pick">更换 / 扫描小帮 R1</button>
+            <button class="btn btn-sm" id="btn-connect-all">搜全部蓝牙设备</button>
+            <button class="btn btn-sm btn-outline-danger" id="btn-native-forget">清除记住设备</button>
+          </div>
+          `
+              : ''
+          }
           <div class="row">
             <button class="btn btn-sm" id="btn-reset-robot">复位小车 (0x40)</button>
             ${
@@ -359,10 +390,17 @@ async function bootstrap() {
             }
           </div>
           <div class="warn-box">
-            <strong>安卓直连排障 3 条：</strong><br />
+            ${
+              mode === 'capacitor-ble'
+                ? `<strong>安卓原生蓝牙提示：</strong><br />
+            1. 安卓 12+ 需允许「附近设备」权限；安卓 11 以下需开启系统定位；<br />
+            2. 小帮 R1 仅支持单设备连接，切后台默认自动释放蓝牙方便手机与平板切换；<br />
+            3. 若更换另一台小帮 R1，点上方「更换 / 扫描小帮 R1」即可重新配对记住。`
+                : `<strong>安卓直连排障 3 条：</strong><br />
             1. 必须用安卓 <strong>Chrome 或 Edge</strong> 打开 HTTPS 网址；<br />
             2. 安卓 11 以下需开系统定位，安卓 12+ 需允许「附近设备」权限；<br />
-            3. 小帮 R1 仅支持单设备连接，如另一台手机/Mac/官方 App 占着，请先点「断开释放蓝牙」。
+            3. 小帮 R1 仅支持单设备连接，如另一台手机/Mac/官方 App 占着，请先点「断开释放蓝牙」。`
+            }
           </div>
         </div>
 
@@ -450,11 +488,19 @@ async function bootstrap() {
   });
 
   // Connection state UI
+  function renderRememberedInfo() {
+    const el = document.getElementById('native-remembered-info');
+    if (!el || !nativeTransport) return;
+    const dev = nativeTransport.getRememberedDevice();
+    el.textContent = dev ? `上次记住的设备：${dev.name} (${dev.deviceId})` : '上次记住的设备：无';
+  }
+
   function renderConnectionState() {
     const st = controller.state;
     statusDot.className = `status-dot ${st}`;
     brandTitle.textContent =
       st === 'connected' && controller.deviceName ? controller.deviceName : '小帮 R1';
+    renderRememberedInfo();
 
     if (st === 'connected') {
       btnConnect.textContent = '断开释放蓝牙';
@@ -466,22 +512,34 @@ async function bootstrap() {
       btnConnect.className = 'btn btn-sm';
       btnConnect.disabled = true;
     } else {
-      btnConnect.textContent = mode === 'bridge' ? '经 Mac 连接' : '连接小帮 R1';
+      const remembered = nativeTransport?.getRememberedDevice() ?? null;
+      btnConnect.textContent =
+        mode === 'bridge'
+          ? '经 Mac 连接'
+          : mode === 'capacitor-ble' && remembered
+            ? '一键回连'
+            : '连接小帮 R1';
       btnConnect.className = 'btn btn-primary btn-sm';
       btnConnect.disabled = mode === 'unsupported';
       if (mode === 'unsupported') {
         connectGuide.innerHTML = `
           <div class="warn-box">
             当前页面无法启用直连蓝牙，也未检测到 Mac 桥接服务。<br/>
-            • 若要<strong>免电脑直连</strong>：请用安卓 <strong>Chrome / Edge</strong> 打开 HTTPS 托管网址。<br/>
+            • 若要<strong>免电脑直连</strong>：请用安卓 <strong>Chrome / Edge</strong> 打开 HTTPS 托管网址，或安装独立安卓 APK。<br/>
             • 若要<strong>局域网桥接</strong>：请在 Mac 运行 <code>./start_bridge.sh</code> 并扫描终端二维码。
+          </div>
+        `;
+      } else if (mode === 'capacitor-ble' && remembered) {
+        connectGuide.innerHTML = `
+          <div class="warn-box">
+            已记住设备 <strong>${escapeHtml(remembered.name)}</strong>。点击右上角「<strong>一键回连</strong>」免弹窗直连（如需换车，点 ⚙️ →「更换 / 扫描小帮 R1」）。
           </div>
         `;
       } else {
         connectGuide.innerHTML = `
           <div class="warn-box">
             尚未连接小帮 R1。点击右上角「<strong>${btnConnect.textContent}</strong>」即可开始遥控${
-              mode === 'web-bluetooth'
+              mode === 'web-bluetooth' || mode === 'capacitor-ble'
                 ? '（若列表里没看到小车，点右上角 ⚙️ →「搜全部蓝牙设备」）。'
                 : '。'
             }
@@ -534,13 +592,21 @@ async function bootstrap() {
     }
   });
 
-  // Connect / Disconnect button (CRITICAL: sync call into requestDevice with zero awaits before it)
+  // Connect / Disconnect button (CRITICAL: Web Bluetooth must keep sync call into requestDevice)
   btnConnect.addEventListener('click', () => {
     if (controller.state === 'connected') {
-      void controller.disconnect();
+      resetDriveControl();
+      if (runner.isRunning) {
+        runner.abort({ stopRobot: false, emitEstop: false });
+        syncSeqButtons();
+      }
+      void controller.disconnect().catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg, true);
+      });
       return;
     }
-    if (controller.state === 'connecting') return;
+    if (controller.state === 'connecting' || controller.isDisconnecting) return;
     void controller.connect().catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(msg, true);
@@ -576,27 +642,58 @@ async function bootstrap() {
     .getElementById('btn-estop-tablet')!
     .addEventListener('click', () => void triggerEstop('local'));
 
-  // Lifecycle stop: ONLY act if THIS device is actively driving or running a program
-  // (prevents an idle observer tablet dimming its screen from killing the active driver)
-  const handleLifecyclePause = () => {
+  // Lifecycle stop & native background release (shares single idempotent ensureStopped() promise!)
+  const stopLocalActivityOnly = () => {
     const active = controller.isDriving || runner.isRunning;
     resetDriveControl();
     if (!active) return;
     if (runner.isRunning) {
-      // Stop locally without escalating to global emergency_stop broadcast
       runner.abort({ stopRobot: false, emitEstop: false });
       syncSeqButtons();
     }
     if (controller.state === 'connected') {
-      void controller.drive(0, 0).catch(() => {});
+      void controller.ensureStopped();
     }
   };
 
-  window.addEventListener('blur', handleLifecyclePause);
-  window.addEventListener('pagehide', handleLifecyclePause);
+  const handleNativeBackgroundRelease = () => {
+    stopLocalActivityOnly();
+    if (mode !== 'capacitor-ble') return;
+    if (controller.state === 'connecting') {
+      nativeTransport?.cancelPendingConnect();
+    }
+    if (!releaseBleOnBg || bgReleasePending) return;
+    if (controller.state === 'connected' || controller.state === 'connecting') {
+      bgReleasePending = true;
+      void controller
+        .disconnect('切后台已自动释放蓝牙')
+        .catch(() => {})
+        .finally(() => {
+          bgReleasePending = false;
+        });
+    }
+  };
+
+  window.addEventListener('blur', stopLocalActivityOnly);
+  window.addEventListener('pagehide', handleNativeBackgroundRelease);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) handleLifecyclePause();
+    if (document.hidden) handleNativeBackgroundRelease();
   });
+
+  if (mode === 'capacitor-ble') {
+    void import('@capacitor/app')
+      .then(({ App }) => {
+        void App.addListener('pause', () => {
+          stopLocalActivityOnly();
+        });
+        void App.addListener('appStateChange', ({ isActive }) => {
+          if (!isActive) {
+            handleNativeBackgroundRelease();
+          }
+        });
+      })
+      .catch(() => {});
+  }
 
   // Drive helpers (manual takeover aborts active sequencer so tablet dual-hand never fights)
   function sendDrive(left: number, right: number) {
@@ -1401,10 +1498,67 @@ async function bootstrap() {
     }
   });
 
-  document.getElementById('btn-connect-all')?.addEventListener('click', () => {
-    if (controller.state === 'connecting') return;
+  const optNativeAuto = document.getElementById('opt-native-auto') as HTMLInputElement | null;
+  const optNativeBgRelease = document.getElementById(
+    'opt-native-bg-release'
+  ) as HTMLInputElement | null;
+  if (optNativeAuto) {
+    optNativeAuto.checked = nativeAutoConnect;
+    optNativeAuto.addEventListener('change', () => {
+      nativeAutoConnect = optNativeAuto.checked;
+      saveNativeAutoConnect(nativeAutoConnect);
+    });
+  }
+  if (optNativeBgRelease) {
+    optNativeBgRelease.checked = releaseBleOnBg;
+    optNativeBgRelease.addEventListener('change', () => {
+      releaseBleOnBg = optNativeBgRelease.checked;
+      saveReleaseBleOnBackground(releaseBleOnBg);
+    });
+  }
+  const switchNativeDevice = async (opts: { acceptAllDevices?: boolean }) => {
+    if (controller.state === 'connecting' || controller.isDisconnecting) return;
     drawerBackdrop.classList.remove('open');
-    void controller.connect({ acceptAllDevices: true }).catch((err: unknown) => {
+    // Stop & safely disconnect old R1 BEFORE picking/switching device so old robot cannot keep moving!
+    if (controller.state === 'connected') {
+      resetDriveControl();
+      if (runner.isRunning) {
+        runner.abort({ stopRobot: false, emitEstop: false });
+        syncSeqButtons();
+      }
+      await controller.disconnect('更换设备，已释放旧连接').catch(() => {});
+    }
+    try {
+      await controller.connect({ forcePicker: true, acceptAllDevices: opts.acceptAllDevices });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(msg, true);
+    }
+  };
+
+  document.getElementById('btn-native-pick')?.addEventListener('click', () => {
+    void switchNativeDevice({ acceptAllDevices: false });
+  });
+  document.getElementById('btn-native-forget')?.addEventListener('click', () => {
+    nativeTransport?.clearRememberedDevice();
+    renderConnectionState();
+    showToast('已清除记住的蓝牙设备');
+  });
+
+  document.getElementById('btn-connect-all')?.addEventListener('click', () => {
+    if (controller.state === 'connecting' || controller.isDisconnecting) return;
+    if (mode === 'capacitor-ble') {
+      void switchNativeDevice({ acceptAllDevices: true });
+      return;
+    }
+    // Web Bluetooth: MUST keep synchronous user gesture chain into requestDevice()
+    drawerBackdrop.classList.remove('open');
+    resetDriveControl();
+    if (runner.isRunning) {
+      runner.abort({ stopRobot: false, emitEstop: false });
+      syncSeqButtons();
+    }
+    void controller.connect({ acceptAllDevices: true, forcePicker: true }).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(msg, true);
     });
@@ -1444,6 +1598,11 @@ async function bootstrap() {
   // Auto-establish Bridge WS session on startup so multi-device status & emergency stop sync immediately
   if (bridgeTransport) {
     void bridgeTransport.initSession();
+  }
+
+  // Native Android APK: single silent auto-reconnect on cold start if device remembered & enabled
+  if (nativeTransport && nativeAutoConnect && nativeTransport.getRememberedDevice()) {
+    void controller.connect({ silentAuto: true });
   }
 }
 

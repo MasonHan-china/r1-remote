@@ -1,6 +1,6 @@
 # Slice 002 — 独立安卓 APK（Capacitor 8 + 原生蓝牙自动回连 + 云端构建）
 
-- 状态：Approved（已吸收 Codex Gate 1 全部 4 Critical + 4 Important 修订，进入独立分支开发）
+- 状态：Gate 2 Passed（Codex 异构复审 PASS，Critical 0 · Important 0；合入 main 并执行云端编包 Gate 3/4）
 - 对应分支：`feat/002-android-apk-native-ble`
 - 创建日期：2026-12-27
 
@@ -34,6 +34,6 @@
 
 ## 5. 门禁与审查签核
 - [x] Gate 1：Codex 方案对抗讨论完成并吸收全部 4 Critical + 4 Important
-- [ ] Gate 2：全量单测 + 构建 + Codex 独立代码审查 PASS
+- [x] Gate 2：全量单测（前端 34/34 + 后端 13/13）+ 构建 + `cap sync` + `gitleaks` 0 泄露 + Codex 独立代码审查 PASS（Critical 0 · Important 0）
 - [ ] Gate 3：GitHub Actions 云端编包全绿 + `apksigner` 与合并 Manifest 校验通过
 - [ ] Gate 4：下载最终 APK 交付至本机并核验完整性

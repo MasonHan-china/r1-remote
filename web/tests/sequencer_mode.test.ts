@@ -185,9 +185,23 @@ describe('detectAppMode', () => {
     vi.useRealTimers();
   });
 
+  it('prioritizes capacitor-ble on native Capacitor runtime even on https://localhost without Web Bluetooth', async () => {
+    const fetchSpy = vi.fn();
+    const mode = await detectAppMode({
+      isCapacitorNative: true,
+      protocol: 'https:',
+      isSecureContext: true,
+      hasWebBluetooth: false,
+      fetchFn: fetchSpy as unknown as typeof fetch,
+    });
+    expect(mode).toBe('capacitor-ble');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('uses web-bluetooth on https without probing /api/health', async () => {
     const fetchSpy = vi.fn();
     const mode = await detectAppMode({
+      isCapacitorNative: false,
       protocol: 'https:',
       isSecureContext: true,
       hasWebBluetooth: true,

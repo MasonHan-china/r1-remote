@@ -1,0 +1,223 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "web/**"
+      - ".github/workflows/build-android-apk.yml"
+  pull_request:
+    paths:
+      - "web/**"
+      - ".github/workflows/build-android-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "android-apk-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  build-debug-pr:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install, Test, Build Web, and Sync Capacitor Android
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: web/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/r1-remote-android-debug.apk"
+
+      - name: Verify Packaged APK Manifest Permissions
+        run: |
+          set -euo pipefail
+          APK_PATH="$RUNNER_TEMP/r1-remote-android-debug.apk"
+          CMDLINE_ANALYZER=$(find "$ANDROID_HOME/cmdline-tools" -name apkanalyzer -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$CMDLINE_ANALYZER" ]; then
+            echo "ERROR: apkanalyzer not found under $ANDROID_HOME/cmdline-tools; refusing intermediate fallback!" >&2
+            exit 1
+          fi
+          "$CMDLINE_ANALYZER" manifest print "$APK_PATH" > "$RUNNER_TEMP/apk_manifest.xml"
+          python3 - "$RUNNER_TEMP/apk_manifest.xml" <<'PYEOF'
+          import sys, xml.etree.ElementTree as ET
+          NS = "{http://schemas.android.com/apk/res/android}"
+          root = ET.parse(sys.argv[1]).getroot()
+          perms = {}
+          for el in root.findall("uses-permission"):
+              name = el.attrib.get(f"{NS}name")
+              if name:
+                  perms[name] = {
+                      "maxSdkVersion": el.attrib.get(f"{NS}maxSdkVersion"),
+                      "usesPermissionFlags": el.attrib.get(f"{NS}usesPermissionFlags"),
+                  }
+          print("APK manifest permissions:", perms)
+          assert perms.get("android.permission.ACCESS_FINE_LOCATION", {}).get("maxSdkVersion") == "30"
+          assert perms.get("android.permission.ACCESS_COARSE_LOCATION", {}).get("maxSdkVersion") == "30"
+          assert perms.get("android.permission.BLUETOOTH_CONNECT") is not None
+          scan = perms.get("android.permission.BLUETOOTH_SCAN")
+          flags = (scan or {}).get("usesPermissionFlags")
+          assert scan is not None and flags in ("neverForLocation", "0x10000"), f"Invalid BLUETOOTH_SCAN: {scan}"
+          PYEOF
+
+      - name: Upload Debug APK Artifact (PR)
+        uses: actions/upload-artifact@v4
+        with:
+          name: r1-remote-android-debug-apk
+          path: ${{ runner.temp }}/r1-remote-android-debug.apk
+          retention-days: 14
+
+  build-release:
+    # Restrict signing Secrets strictly to trusted pushes/manual runs on refs/heads/main
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install, Test, Build Web, and Sync Capacitor Android
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npx cap sync android
+
+      - name: Decode Release Keystore & Build Signed Release APK
+        working-directory: web/android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: "true"
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "ERROR: Missing required Android signing secrets for release build!" >&2
+            exit 1
+          fi
+          KEYSTORE_FILE="$RUNNER_TEMP/release.p12"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+          chmod +x gradlew
+          ./gradlew assembleRelease -PversionCode="${{ github.run_number }}" -PversionName="1.0.${{ github.run_number }}"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/r1-remote-android.apk"
+
+      - name: Verify Release Signature, SHA-256 Fingerprint, and Merged Manifest
+        env:
+          EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          APK_PATH="$RUNNER_TEMP/r1-remote-android.apk"
+          ls -lh "$APK_PATH"
+
+          if [ -z "${EXPECTED_CERT_SHA256:-}" ]; then
+            echo "ERROR: ANDROID_CERT_SHA256 secret is required for release verification!" >&2
+            exit 1
+          fi
+
+          echo "=== apksigner verify ==="
+          SIGN_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$APK_PATH")
+          echo "$SIGN_OUT"
+
+          # Exact normalized SHA-256 comparison (strip colons/spaces, lowercase)
+          python3 - "$SIGN_OUT" "$EXPECTED_CERT_SHA256" <<'PYEOF'
+          import re, sys
+          sign_out, expected_raw = sys.argv[1], sys.argv[2]
+          expected = re.sub(r'[^0-9a-fA-F]', '', expected_raw).lower()
+          assert len(expected) == 64, f"Expected SHA-256 must be 64 hex chars, got {len(expected)}"
+          found = [
+              re.sub(r'[^0-9a-fA-F]', '', m.group(1)).lower()
+              for m in re.finditer(r'certificate SHA-256 digest:\s*([0-9a-fA-F: ]+)', sign_out)
+          ]
+          assert expected in found, f"Certificate SHA-256 mismatch! Found: {found}"
+          print("Certificate SHA-256 verified cleanly.")
+          PYEOF
+
+          echo "=== Packaged APK AndroidManifest.xml verification ==="
+          CMDLINE_ANALYZER=$(find "$ANDROID_HOME/cmdline-tools" -name apkanalyzer -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$CMDLINE_ANALYZER" ]; then
+            echo "ERROR: apkanalyzer not found under $ANDROID_HOME/cmdline-tools; refusing intermediate fallback!" >&2
+            exit 1
+          fi
+          "$CMDLINE_ANALYZER" manifest print "$APK_PATH" > "$RUNNER_TEMP/apk_manifest.xml"
+          python3 - "$RUNNER_TEMP/apk_manifest.xml" <<'PYEOF'
+          import sys, xml.etree.ElementTree as ET
+          NS = "{http://schemas.android.com/apk/res/android}"
+          root = ET.parse(sys.argv[1]).getroot()
+          assert root.attrib.get("package") == "io.github.r1remote.app", f"Unexpected package: {root.attrib.get('package')}"
+          perms = {}
+          for el in root.findall("uses-permission"):
+              name = el.attrib.get(f"{NS}name")
+              if name:
+                  perms[name] = {
+                      "maxSdkVersion": el.attrib.get(f"{NS}maxSdkVersion"),
+                      "usesPermissionFlags": el.attrib.get(f"{NS}usesPermissionFlags"),
+                  }
+          print("APK manifest permissions:", perms)
+          assert perms.get("android.permission.ACCESS_FINE_LOCATION", {}).get("maxSdkVersion") == "30"
+          assert perms.get("android.permission.ACCESS_COARSE_LOCATION", {}).get("maxSdkVersion") == "30"
+          assert perms.get("android.permission.BLUETOOTH_CONNECT") is not None
+          scan = perms.get("android.permission.BLUETOOTH_SCAN")
+          flags = (scan or {}).get("usesPermissionFlags")
+          assert scan is not None and flags in ("neverForLocation", "0x10000"), f"Invalid BLUETOOTH_SCAN: {scan}"
+          PYEOF
+
+      - name: Cleanup Keystore from Runner Temp
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.p12"
+
+      - name: Upload Signed Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r1-remote-android-apk
+          path: ${{ runner.temp }}/r1-remote-android.apk
+          retention-days: 90

@@ -1,4 +1,5 @@
 import { bytesToHex } from '../protocol/blufi';
+import { TransportTimeoutError } from './errors';
 import type { ConnectOptions, R1Transport, TransportWriteOptions } from './types';
 
 const TOKEN_STORAGE_KEY = 'r1_bridge_token';
@@ -290,7 +291,7 @@ export class BridgeTransport implements R1Transport {
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingAcks.delete(id);
-        reject(new Error(`桥接请求超时（>${timeoutMs}ms）`));
+        reject(new TransportTimeoutError(`桥接请求超时（>${timeoutMs}ms）`));
       }, timeoutMs);
       this.pendingAcks.set(id, { resolve, reject, timer });
       this.ws!.send(JSON.stringify({ ...body, id }));
