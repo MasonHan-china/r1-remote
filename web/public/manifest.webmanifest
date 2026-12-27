@@ -1,0 +1,25 @@
+{
+  "name": "小帮 R1 遥控器",
+  "short_name": "小帮R1",
+  "description": "作业帮小帮 R1（帮帮号）安卓蓝牙直连与局域网桥接双模遥控器",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

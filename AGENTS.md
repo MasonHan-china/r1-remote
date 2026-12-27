@@ -1,0 +1,33 @@
+# R1 Remote — 仓内开发规则与护栏
+
+## 项目定位
+面向安卓手机与安卓平板的「小帮 R1（帮帮号）」双模网页遥控 App（PWA），支持 **Web Bluetooth 直连（免开电脑）** 与 **Mac 本地 BLE 桥接（局域网兜底）**，内置方向遥控、语音播报、15×8 点阵屏控制与简易编程编排四大模块。
+
+## 技术栈
+- 前端：`web/` — Vite（`base: './'`）+ TypeScript + Vitest + PWA（相对路径 Manifest + 真 PNG 192/512 图标 + Service Worker）
+- 桥接后端：`bridge/server.py` — Python 3.13 + `bleak` + `aiohttp`（WebSocket `/ws` + `/api/health` + 托管 `web/dist`）
+- 协议单一真源：前端 TS 唯一负责 `0x40`–`0x47` 业务 payload 编码；物理 BLE 连接持有者（`WebBluetoothTransport` 或 `bridge/server.py`）唯一负责封装 4 字节 BluFi 帧头与递增 `seq`。
+
+## 硬护栏（违反即 Critical）
+1. **BluFi `seq` 归属物理 BLE 连接持有者**：`R1Transport` 只传业务 payload（`[opcode, ...args]`），严禁前端预拼 BluFi 帧头。每次物理 BLE 建立连接归零 `seq=0`，仅在确认写入成功后自增。
+2. **电机防暴走与双端看门狗**：
+   - 前端摇杆/方向键必须绑定单 `pointerId` + `setPointerCapture` + `touch-action: none` + `user-select: none` + 禁用 `contextmenu`；在 `pointerup`/`pointercancel`/`blur`/`visibilitychange`/`pagehide` 时必发 `(0, 0)`。
+   - 非零速度驾驶或编排移动期间，前端每 `200ms` 发一次保活帧；`bridge/server.py` 设 `600ms` 电机看门狗，超时、控车端 WS 断连或服务端 `SIGINT/SIGTERM` 退出时强制立即写入 `(0, 0)`。
+   - 急停指令 `(0, 0)` 绕过节流与去重缓存；桥接端收到急停开启 `500ms` 冷却窗（丢弃期间非零电机帧）并向全部在线客户端广播 `emergency_stop`。
+3. **BLE 串行写入队列与超时防死锁**：单次最多 1 个 in-flight write，每次 BLE 写入带 `1500ms` 超时保护；超时或断连立即清队列并转断连态。
+4. **小帮 R1 广播发现规则**：实测本机 R1 广播包 `uuids=[]`，仅广播名称 `小帮R1-...`。Web Bluetooth 必须用 `filters: [{ namePrefix: '小帮R1' }]` + `optionalServices: ['0000ffff-0000-1000-8000-00805f9b34fb']`，并提供「扫描全部设备」兜底；严禁把 `0000ffff` 放进 `filters`。`requestDevice()` 必须在同步点击回调中调用，重连须重建 `service/char/notify`。
+5. **帧长度与 MTU 硬校验**：`payload = [opcode, ...args]` 严格校验 UTF-8 字节数 ≤ 255（`0x43` 文本 ≤ `255 - 2 - voiceLen`，UI 保守软上限 180 字节防安卓 BLE MTU 247 静默丢包；`0x46` 文本 ≤ `253`）；严禁截断半个多字节字符或溢出 `uint8`。
+6. **PWA 与桥接入口隔离**：仅在 `isSecureContext && 非桥接模式` 注册 SW；SW 显式放行 `/api/`、`/ws` 与非 GET；`http:` 入口优先以 `800ms` 超时探测 `/api/health`（强校验 JSON `mode === 'bridge'`），`https:` 入口直接走 Web Bluetooth。
+7. **局域网桥接安全与网卡过滤**：启动生成 6 位随机 `token` 拼入终端二维码链接（`?token=xxx`），WS 握手校验 token，不开放 `*` CORS；选局域网 IP 时优先物理私网段，过滤 `198.18.0.0/15`（FlClash TUN）、`127.*`、`169.254.*`。
+8. **安全与发布纪律**：严禁提交密钥/手机号/隐私；未经用户明确授权严禁 `git push` 或线上部署。
+
+## 常用门禁命令
+- 前端单测：`cd web && npm test`
+- 前端类型检查与构建：`cd web && npm run build`
+- 后端单测：`.venv/bin/python -m unittest discover -s tests -v`
+
+## 已知雷区清单
+- **Web Bluetooth 安全上下文**：安卓 Chrome/Edge 仅在 `https://` 或 `http://localhost` 暴露 `navigator.bluetooth`；局域网明文 `http://192.168.x.x` 只能走 Mac 桥接模式。
+- **安卓浏览器与权限**：国内自带浏览器普遍不支持 Web Bluetooth，直连必须用 **Chrome** 或 **Edge**；安卓 11- 需开定位服务，安卓 12+ 需授「附近设备」权限。
+- **BLE 单连接独占**：R1 被手机/平板/Mac/官方 App 任一端连上即停止广播，需提供一键「断开释放蓝牙」，桥接端全部 WS 断开 60s 后自动释放 `BleakClient`。
+- **硬件实测结论与待校对项**：真机实测确认 `0x47` 15×8 点阵为 **高位在上（MSB-top：`bit 7 = 顶行`、`bit 0 = 底行`）**，已设为默认编码；`0x41` 左右轮极性、`0x47` 水平方向、`0x46` 中文滚动字库仍在 Gate 3 真机实测核对，前端设置抽屉保留反转校准与微动测试按钮。
