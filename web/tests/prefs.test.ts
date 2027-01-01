@@ -61,23 +61,27 @@ describe('storage/prefs resilience', () => {
     localStorage.setItem('r1_matrix_grid_v1', '[1,2,3]');
     expect(loadMatrixGrid().length).toBe(8);
 
-    // Invalid step entries (e.g., missing fields, invalid voice/face, >180B TTS, or null brightness) are filtered out safely
+    // Invalid step entries (e.g., missing fields, invalid voice/face, >2000-char TTS, or null brightness) are filtered out safely;
+    // long TTS speak steps within 2000 chars (>180B) are now preserved!
+    const longSpeak = '这是一段超过两百字节的编排长台词，用来验证小帮机器人长语音分段连播支持。'.repeat(3);
     localStorage.setItem(
       'r1_seq_steps_v1',
       JSON.stringify([
         { id: 'ok1', type: 'wait', durationSec: 1.5 },
         { id: 'ok2', type: 'move', direction: 'arc_left', speed: 150, durationSec: 99 },
+        { id: 'ok3', type: 'speak', text: longSpeak, voice: 'longqiang_v2', waitSec: 45 },
         { id: 'bad1', type: 'text', message: 'HI', brightness: null, waitSec: 2 },
         { id: 'bad2', type: 'move', direction: 'warp', speed: 50, durationSec: 1 },
         { id: 'bad3', type: 'speak', text: '   ', voice: 'longqiang_v2', waitSec: 3 },
         { id: 'bad4', type: 'speak', text: '你好', voice: 'unknown_voice', waitSec: 3 },
-        { id: 'bad5', type: 'speak', text: '你'.repeat(65), voice: 'longqiang_v2', waitSec: 3 },
+        { id: 'bad5', type: 'speak', text: '你'.repeat(2001), voice: 'longqiang_v2', waitSec: 3 },
         { id: 'bad6', type: 'face', faceId: 'nonexistent', brightness: 3 },
       ])
     );
     expect(loadSequenceSteps()).toEqual([
       { id: 'ok1', type: 'wait', durationSec: 1.5 },
       { id: 'ok2', type: 'move', direction: 'arc_left', speed: 100, durationSec: 10 },
+      { id: 'ok3', type: 'speak', text: longSpeak, voice: 'longqiang_v2', waitSec: 45 },
     ]);
   });
 

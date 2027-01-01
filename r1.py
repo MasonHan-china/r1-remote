@@ -4,6 +4,13 @@ import os
 import struct
 from bleak import BleakClient, BleakScanner
 
+from bridge.blufi import (
+    SAFE_TTS_SEGMENT_BYTES,
+    encode_blufi_frames,
+    max_chunk_for_mtu,
+    split_tts_segments,
+)
+
 DEFAULT_ADDR = os.environ.get("R1_BLE_ADDR") or ""
 DEFAULT_NAME_PREFIX = "小帮R1"
 
@@ -30,12 +37,9 @@ class R1Robot:
         self.seq = 0
         self.notifications: list[bytes] = []
 
-    def _build_frame(self, payload: bytes, frame_ctrl: int = 0x00) -> bytes:
-        if len(payload) > 255:
-            raise ValueError(f"Payload too long ({len(payload)} > 255)")
-        frame = bytes([0x4D, frame_ctrl, self.seq & 0xFF, len(payload)]) + payload
-        self.seq = (self.seq + 1) & 0xFF
-        return frame
+    def _max_chunk(self) -> int:
+        mtu = getattr(self.client, "mtu_size", None) if self.client else None
+        return max_chunk_for_mtu(mtu)
 
     def _on_notify(self, sender, data: bytearray):
         raw = bytes(data)
@@ -74,11 +78,20 @@ class R1Robot:
                 pass
             await self.client.disconnect()
 
-    async def send_payload(self, payload: bytes, frame_ctrl: int = 0x00):
+    async def send_payload(self, payload: bytes, max_chunk: int | None = None):
         assert self.client is not None
-        frame = self._build_frame(payload, frame_ctrl=frame_ctrl)
-        print(f"[SEND] {frame.hex()}", flush=True)
-        await self.client.write_gatt_char(UUID_WRITE, frame, response=True)
+        chunk_limit = max_chunk if max_chunk is not None else self._max_chunk()
+        frames = encode_blufi_frames(payload, self.seq, max_chunk=chunk_limit)
+        for idx, frame in enumerate(frames):
+            if len(frames) > 1:
+                print(
+                    f"[SEND frag {idx + 1}/{len(frames)} seq={frame[2]} ctrl=0x{frame[1]:02x} len={frame[3]}] {frame.hex()}",
+                    flush=True,
+                )
+            else:
+                print(f"[SEND] {frame.hex()}", flush=True)
+            await self.client.write_gatt_char(UUID_WRITE, frame, response=True)
+            self.seq = (self.seq + 1) & 0xFF
 
     async def reset(self):
         await self.send_payload(bytes([0x40]))
@@ -91,14 +104,36 @@ class R1Robot:
             await asyncio.sleep(duration)
             await self.send_payload(struct.pack("<Bbb", 0x41, 0, 0))
 
+    @staticmethod
+    def _estimate_segment_wait(seg: str) -> float:
+        cjk = sum(1 for ch in seg if "\u2e80" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff")
+        ascii_alnum = sum(1 for ch in seg if ch.isascii() and ch.isalnum())
+        strong_p = sum(1 for ch in seg if ch in "。！？；!?;.\n")
+        minor_p = sum(1 for ch in seg if ch in "，、：,:…")
+        other = max(0, len(seg.strip()) - cjk - ascii_alnum - strong_p - minor_p)
+        sec = 2.0 + cjk * 0.27 + ascii_alnum * 0.09 + other * 0.12 + strong_p * 0.35 + minor_p * 0.18
+        return max(3.0, min(60.0, sec))
+
     async def speak(self, text: str, voice: str = "longqiang_v2", wait: float | None = None):
         v_bytes = voice.encode("utf-8")
-        t_bytes = text.encode("utf-8")
-        payload = bytes([0x43, len(v_bytes)]) + v_bytes + t_bytes
-        await self.send_payload(payload)
-        delay = wait if wait is not None else max(6.5, 3.0 + len(text) * 0.45)
-        print(f"Waiting {delay:.1f}s for speech playback...", flush=True)
-        await asyncio.sleep(delay)
+        segments = split_tts_segments(text, max_bytes=SAFE_TTS_SEGMENT_BYTES)
+        if not segments:
+            raise ValueError("播报文本不能为空")
+        total = len(segments)
+        for idx, seg in enumerate(segments):
+            t_bytes = seg.encode("utf-8")
+            payload = bytes([0x43, len(v_bytes)]) + v_bytes + t_bytes
+            if total > 1:
+                print(f"[TTS {idx + 1}/{total}] ({len(t_bytes)}B) {seg}", flush=True)
+            await self.send_payload(payload)
+            if idx < total - 1:
+                seg_delay = self._estimate_segment_wait(seg)
+                print(f"Waiting {seg_delay:.1f}s before next segment...", flush=True)
+                await asyncio.sleep(seg_delay)
+            else:
+                delay = wait if wait is not None else max(6.5, self._estimate_segment_wait(seg))
+                print(f"Waiting {delay:.1f}s for speech playback...", flush=True)
+                await asyncio.sleep(delay)
 
     async def clear_screen(self):
         await self.send_payload(bytes([0x44]))
@@ -107,7 +142,10 @@ class R1Robot:
         await self.send_payload(bytes([0x45, x & 0xFF, y & 0xFF, 1 if on else 0]))
 
     async def text(self, message: str, brightness: int = 3, wait: float = 2.0):
-        payload = bytes([0x46, max(0, min(15, int(brightness)))]) + message.encode("utf-8")
+        msg_bytes = message.encode("utf-8")
+        if len(msg_bytes) > 253:
+            raise ValueError(f"滚动文字超过 253 字节上限（当前 {len(msg_bytes)} 字节）")
+        payload = bytes([0x46, max(1, min(15, int(brightness)))]) + msg_bytes
         await self.send_payload(payload)
         if wait > 0:
             await asyncio.sleep(wait)

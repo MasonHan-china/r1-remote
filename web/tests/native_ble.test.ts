@@ -5,11 +5,14 @@ import {
   DEFAULT_NAME_PREFIX,
   encodeResetPayload,
   encodeScrollTextPayload,
+  encodeSpeakPayload,
+  MAX_FRAGMENTED_PAYLOAD_BYTES,
   UUID_NOTIFY,
   UUID_SERVICE,
   UUID_WRITE,
 } from '../src/protocol/blufi';
 import {
+  FragmentTransferError,
   PayloadTooLargeError,
   TeardownFailedError,
   TransportTimeoutError,
@@ -295,7 +298,7 @@ describe('NativeBleTransport (Capacitor 8)', () => {
     expect(noWriteFake.disconnectedIds).toContain('AA:BB:CC:DD:EE:FF');
     expect(noWriteStore.load()).toBeNull();
 
-    // MTU=23 rejects 17B payload without disconnecting BLE
+    // MTU=23 automatically BluFi-fragments an 18B payload into 2 frames <= 20B ATT limit!
     const fake = createFakeNativeBle({ mtu: 23 });
     const transport = new NativeBleTransport({
       clientLoader: async () => fake.client,
@@ -304,10 +307,178 @@ describe('NativeBleTransport (Capacitor 8)', () => {
     const ctrl = new R1Controller(transport);
     await ctrl.connect();
 
-    await expect(ctrl.scrollText('0123456789ABCDEF')).rejects.toBeInstanceOf(PayloadTooLargeError);
+    await expect(ctrl.scrollText('0123456789ABCDEF')).resolves.toBeUndefined();
+    expect(fake.writtenFrames.length).toBe(2);
+    expect(fake.writtenFrames[0][1]).toBe(0x10);
+    expect(fake.writtenFrames[0][2]).toBe(0);
+    expect(fake.writtenFrames[0].length).toBeLessThanOrEqual(20);
+    expect(fake.writtenFrames[1][1]).toBe(0x00);
+    expect(fake.writtenFrames[1][2]).toBe(1);
+    expect(fake.writtenFrames[1].length).toBeLessThanOrEqual(20);
+
+    // Oversized payload (> MAX_FRAGMENTED_PAYLOAD_BYTES) through CommandQueue + R1Controller.onWriteError
+    // MUST throw non-fatal PayloadTooLargeError WITHOUT disconnecting BLE!
+    await expect(
+      ctrl.queue.enqueue(new Uint8Array(MAX_FRAGMENTED_PAYLOAD_BYTES + 1).fill(0x43), true)
+    ).rejects.toBeInstanceOf(PayloadTooLargeError);
     expect(ctrl.state).toBe('connected');
+    expect(fake.disconnectedIds.length).toBe(0);
     await expect(ctrl.scrollText('HELLO')).resolves.toBeUndefined();
-    expect(fake.writtenFrames.length).toBe(1);
+    expect(fake.writtenFrames.length).toBe(3);
+    expect(fake.writtenFrames[2][2]).toBe(2);
+  });
+
+  it('sends BluFi multi-fragment TTS atomically without motor heartbeat interleaving and disconnects cleanly on mid-fragment estop', async () => {
+    // 1. Atomic multi-fragment send: motor heartbeat fires during frag#0 -> MUST wait until ALL fragments finish!
+    let releaseFrag0!: () => void;
+    let writeIdx = 0;
+    const atomicFake = createFakeNativeBle({
+      mtu: 185,
+      holdWrite: () => new Promise<void>((res) => { releaseFrag0 = res; }),
+    });
+    const origWrite = atomicFake.client.write.bind(atomicFake.client);
+    atomicFake.client.write = async (d, s, c, v, o) => {
+      writeIdx++;
+      return origWrite(d, s, c, v, o);
+    };
+    const atomicT = new NativeBleTransport({
+      clientLoader: async () => atomicFake.client,
+      deviceStore: createMemoryDeviceStore({ deviceId: 'AA:BB:CC:DD:EE:FF', name: '小帮R1-DEMO' }),
+    });
+    const atomicCtrl = new R1Controller(atomicT, { heartbeatMs: 100, motorIntervalMs: 50 });
+    await atomicCtrl.connect();
+
+    const longSpeakP = atomicCtrl.speak('石'.repeat(85), 'longqiang_v2'); // 269B payload -> 2 frags at MTU=185
+    await vi.advanceTimersByTimeAsync(20);
+    // Queue motor drive while frag#0 is still in flight
+    const motorP = atomicCtrl.drive(50, 50);
+    await vi.advanceTimersByTimeAsync(150);
+    releaseFrag0();
+    await Promise.all([longSpeakP, motorP]);
+    await atomicCtrl.drive(0, 0);
+
+    // Written frames: frag#0 (ctrl=0x10, seq=0), frag#1 (ctrl=0x00, seq=1), then motor (413232, seq=2), then stop (410000, seq=3)
+    expect(writeIdx).toBe(4);
+    expect(atomicFake.writtenFrames[0][1]).toBe(0x10);
+    expect(atomicFake.writtenFrames[0][2]).toBe(0);
+    expect(atomicFake.writtenFrames[1][1]).toBe(0x00);
+    expect(atomicFake.writtenFrames[1][2]).toBe(1);
+    expect(bytesToHex(atomicFake.writtenFrames[2].slice(4))).toBe('413232');
+    expect(atomicFake.writtenFrames[2][2]).toBe(2);
+
+    // 2. Mid-fragment emergency stop (after frag#0 written): aborts frag#1 AND disconnects BLE so zero half-packet remains!
+    let releaseMidFrag0!: () => void;
+    const abortFake = createFakeNativeBle({
+      mtu: 185,
+      holdWrite: () => new Promise<void>((res) => { releaseMidFrag0 = res; }),
+    });
+    const abortT = new NativeBleTransport({
+      clientLoader: async () => abortFake.client,
+      deviceStore: createMemoryDeviceStore({ deviceId: 'AA:BB:CC:DD:EE:FF', name: '小帮R1-DEMO' }),
+    });
+    const abortCtrl = new R1Controller(abortT);
+    const abortStates: Array<{ state: string; reason?: string; isError?: boolean }> = [];
+    abortCtrl.onStateChange((state, reason, isError) => {
+      abortStates.push({ state, reason, isError });
+    });
+    await abortCtrl.connect();
+
+    const speakAbortP = abortCtrl.speak('石'.repeat(85), 'longqiang_v2').catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(10);
+    // Mid-fragment emergencyStop MUST resolve cleanly as true (never reject with misleading write-timeout error)
+    const estopP = abortCtrl.emergencyStop('local');
+    releaseMidFrag0();
+    const err = await speakAbortP;
+    const estopOk = await estopP;
+
+    expect(err).toBeInstanceOf(Error);
+    expect(estopOk).toBe(true);
+    // Only frag#0 reached wire; frag#1 was aborted and physical BLE disconnected to wipe half-packet!
+    expect(abortFake.writtenFrames.length).toBe(1);
+    expect(abortFake.writtenFrames[0][1]).toBe(0x10);
+    expect(abortFake.disconnectedIds).toContain('AA:BB:CC:DD:EE:FF');
+    expect(abortCtrl.state).toBe('disconnected');
+    const lastState = abortStates[abortStates.length - 1];
+    expect(lastState).toEqual({
+      state: 'disconnected',
+      reason: '急停已中止分片并安全释放蓝牙',
+      isError: false,
+    });
+
+    // 3. Per-fragment timeout refresh: 4 fragments at 600ms each (2400ms total > 1500ms) succeeds cleanly!
+    const slowStepFake = createFakeNativeBle({ mtu: 23 }); // maxChunk=16
+    const origSlowWrite = slowStepFake.client.write.bind(slowStepFake.client);
+    slowStepFake.client.write = async (d, s, c, v, o) => {
+      await new Promise((res) => setTimeout(res, 600));
+      return origSlowWrite(d, s, c, v, o);
+    };
+    const slowStepT = new NativeBleTransport({
+      clientLoader: async () => slowStepFake.client,
+      deviceStore: createMemoryDeviceStore({ deviceId: 'AA:BB:CC:DD:EE:FF', name: '小帮R1-DEMO' }),
+    });
+    const slowStepCtrl = new R1Controller(slowStepT, { writeTimeoutMs: 1500 });
+    await slowStepCtrl.connect();
+
+    const payload50 = encodeSpeakPayload('一二三四五六七八九十十二', 'longqiang_v2'); // 2+12+36=50B -> 4 frags at maxChunk=16
+    const multiP = slowStepCtrl.queue.enqueue(payload50, true);
+    await vi.advanceTimersByTimeAsync(2600);
+    await expect(multiP).resolves.toBeUndefined();
+    expect(slowStepFake.writtenFrames.length).toBe(4);
+    expect(slowStepCtrl.state).toBe('connected');
+
+    // 4. Mid-fragment stall on frag#2 (> writeTimeoutMs): triggers TransportTimeoutError, aborts frag#3..4, and disconnects BLE!
+    const stallFake = createFakeNativeBle({ mtu: 23 }); // 4 frags for payload50
+    let stallCall = 0;
+    const origStallWrite = stallFake.client.write.bind(stallFake.client);
+    stallFake.client.write = async (d, s, c, v, o) => {
+      stallCall++;
+      if (stallCall === 2) {
+        // Hang frag#2 forever until queue step timeout fires
+        return new Promise<void>(() => {});
+      }
+      return origStallWrite(d, s, c, v, o);
+    };
+    const stallT = new NativeBleTransport({
+      clientLoader: async () => stallFake.client,
+      deviceStore: createMemoryDeviceStore({ deviceId: 'AA:BB:CC:DD:EE:FF', name: '小帮R1-DEMO' }),
+    });
+    const stallCtrl = new R1Controller(stallT, { writeTimeoutMs: 1500 });
+    await stallCtrl.connect();
+
+    const stallErrP = stallCtrl.queue.enqueue(payload50, true).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1600);
+    const stallErr = await stallErrP;
+    expect(stallErr).toBeInstanceOf(TransportTimeoutError);
+    expect(stallCall).toBe(2);
+    expect(stallFake.writtenFrames.length).toBe(1); // only frag#1 succeeded before frag#2 stalled
+    expect(stallFake.disconnectedIds).toContain('AA:BB:CC:DD:EE:FF');
+    expect(stallCtrl.state).toBe('disconnected');
+
+    // 5. Pre-fragment abort (partialSent=false): link stays healthy and connected (no false disconnect)!
+    const preAbortFake = createFakeNativeBle({ mtu: 185 });
+    const preAbortT = new NativeBleTransport({
+      clientLoader: async () => preAbortFake.client,
+      deviceStore: createMemoryDeviceStore({ deviceId: 'AA:BB:CC:DD:EE:FF', name: '小帮R1-DEMO' }),
+    });
+    const preAbortCtrl = new R1Controller(preAbortT);
+    await preAbortCtrl.connect();
+
+    const origSendPayload = preAbortT.sendPayload.bind(preAbortT);
+    let throwPreAbortOnce = true;
+    preAbortT.sendPayload = async (payload, opts) => {
+      if (throwPreAbortOnce) {
+        throwPreAbortOnce = false;
+        throw new FragmentTransferError('预发送阶段已被中止', false);
+      }
+      return origSendPayload(payload, opts);
+    };
+    await expect(
+      preAbortCtrl.queue.enqueue(encodeSpeakPayload('预中止测试', 'longqiang_v2'), true)
+    ).rejects.toSatisfy((e: unknown) => e instanceof FragmentTransferError && e.partialSent === false);
+    expect(preAbortCtrl.state).toBe('connected');
+    expect(preAbortFake.disconnectedIds.length).toBe(0);
+    await expect(preAbortCtrl.scrollText('ALIVE')).resolves.toBeUndefined();
+    expect(preAbortFake.writtenFrames.length).toBe(1);
   });
 
   it('aborts Ready if disconnected mid-getMtu, blocks concurrent connect, guards late write from bumping seq, and handles picker cancel', async () => {

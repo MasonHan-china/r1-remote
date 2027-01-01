@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { R1Controller } from '../src/controller/r1Controller';
 import {
   bytesToHex,
   DEFAULT_NAME_PREFIX,
   encodeMotorPayload,
   encodeResetPayload,
+  encodeSpeakPayload,
   UUID_NOTIFY,
   UUID_SERVICE,
   UUID_WRITE,
 } from '../src/protocol/blufi';
+import { FragmentTransferError } from '../src/transport/errors';
 import {
   BridgeTransport,
   resolveBridgeToken,
@@ -212,16 +215,46 @@ describe('WebBluetoothTransport', () => {
     expect(env.written[env.written.length - 1].bytes[2]).toBe(0);
   });
 
-  it('forces writeValueWithResponse for reliable/emergency frames even when writeWithoutResponse is supported', async () => {
+  it('forces writeValueWithResponse for reliable/emergency/multi-fragment frames and aborts cleanly mid-fragment', async () => {
     const env = createFakeBleEnv({ supportsWriteWithoutResponse: true });
-    const transport = new WebBluetoothTransport(() => env.bt);
+    const transport = new WebBluetoothTransport(() => env.bt, { maxChunk: 178 });
     await transport.connect();
 
     await transport.sendPayload(encodeMotorPayload(40, 40), { reliable: false });
     await transport.sendPayload(encodeResetPayload(), { reliable: true });
     await transport.sendEmergencyStop();
 
-    expect(env.written.map((w) => w.method)).toEqual(['withoutResp', 'withResp', 'withResp']);
+    // 269B TTS payload fragments into 2 frames and ALWAYS uses writeValueWithResponse even if reliable=false
+    const payload269 = encodeSpeakPayload('石'.repeat(85), 'longqiang_v2');
+    await transport.sendPayload(payload269, { reliable: false });
+
+    expect(env.written.map((w) => w.method)).toEqual([
+      'withoutResp',
+      'withResp',
+      'withResp',
+      'withResp',
+      'withResp',
+    ]);
+    expect(env.written[3].bytes[1]).toBe(0x10);
+    expect(env.written[3].bytes[2]).toBe(3);
+    expect(env.written[4].bytes[1]).toBe(0x00);
+    expect(env.written[4].bytes[2]).toBe(4);
+
+    // Mid-fragment abort throws FragmentTransferError with partialSent=true and stops frag#1
+    let releaseFirst!: () => void;
+    const abortEnv = createFakeBleEnv({
+      holdFirstWrite: () => new Promise<void>((res) => { releaseFirst = res; }),
+    });
+    const abortT = new WebBluetoothTransport(() => abortEnv.bt, { maxChunk: 178 });
+    await abortT.connect();
+    const ac = new AbortController();
+    const sendP = abortT.sendPayload(payload269, { signal: ac.signal });
+    ac.abort();
+    releaseFirst();
+    await expect(sendP).rejects.toSatisfy(
+      (e: unknown) => e instanceof FragmentTransferError && e.partialSent === true
+    );
+    expect(abortEnv.written.length).toBe(1);
   });
 
   it('distinguishes chooser UserCancelError from non-R1 service NotFoundError and prevents late write from bumping seq', async () => {
@@ -368,5 +401,71 @@ describe('BridgeTransport', () => {
     expect(await closeErr).toContain('断开');
     expect(transport.isConnected).toBe(false);
     expect(transport.canEmergencyStop()).toBe(false);
+  });
+
+  it('aborts in-flight long TTS WS RPC immediately on emergencyStop so single-client bridge estop is never HOL-blocked', async () => {
+    const ws = createFakeWs();
+    const transport = new BridgeTransport({
+      wsFactory: () => ws,
+      tokenProvider: () => 'tok123',
+    });
+    const ctrl = new R1Controller(transport);
+
+    const connP = ctrl.connect();
+    ws.readyState = 1;
+    ws.emit('open');
+    await Promise.resolve();
+    const connReq = ws.sent[0];
+    ws.emit('message', {
+      data: JSON.stringify({
+        type: 'status',
+        clientId: 'solo1',
+        bleConnected: true,
+        deviceName: '小帮R1-BRIDGE',
+      }),
+    });
+    ws.emit('message', {
+      data: JSON.stringify({
+        type: 'ack',
+        id: connReq.id,
+        ok: true,
+        bleConnected: true,
+        deviceName: '小帮R1-BRIDGE',
+      }),
+    });
+    await connP;
+
+    // 1. Direct signal abort rejects immediately with FragmentTransferError(partialSent=false)
+    const ac = new AbortController();
+    const directP = transport.sendPayload(encodeSpeakPayload('石'.repeat(85), 'longqiang_v2'), {
+      signal: ac.signal,
+    });
+    ac.abort();
+    await expect(directP).rejects.toSatisfy(
+      (e: unknown) => e instanceof FragmentTransferError && e.partialSent === false
+    );
+
+    // 2. Through R1Controller + CommandQueue: long 0x43 RPC in flight (no ack yet from bridge) ->
+    //    clicking emergencyStop MUST immediately abort local RPC and send {type:'emergency_stop'} on WS!
+    const speakErrP = ctrl.speak('石'.repeat(85), 'longqiang_v2').catch((e: unknown) => e);
+    await Promise.resolve();
+    const sentBeforeEstop = ws.sent.length;
+    expect(ws.sent[sentBeforeEstop - 1].type).toBe('payload');
+
+    const estopP = ctrl.emergencyStop('local');
+    // Flush microtasks ONLY (0ms timer advance — MUST NOT wait for 15s RPC timeout!)
+    await vi.advanceTimersByTimeAsync(0);
+
+    const estopMsg = ws.sent[ws.sent.length - 1];
+    expect(estopMsg.type).toBe('emergency_stop');
+
+    // Bridge acks emergency_stop
+    ws.emit('message', {
+      data: JSON.stringify({ type: 'ack', id: estopMsg.id, ok: true, bleConnected: false }),
+    });
+    expect(await estopP).toBe(true);
+    const speakErr = await speakErrP;
+    expect(speakErr).toBeInstanceOf(FragmentTransferError);
+    expect((speakErr as FragmentTransferError).partialSent).toBe(false);
   });
 });

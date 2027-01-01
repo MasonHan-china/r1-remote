@@ -12,9 +12,10 @@ import {
   estimateSpeakDurationSec,
   MATRIX_COLS,
   MATRIX_ROWS,
+  MAX_LONG_TTS_CHARS,
   MAX_PAYLOAD_BYTES,
   PRESET_FACES,
-  SOFT_TTS_TEXT_BYTES,
+  SAFE_TTS_SEGMENT_BYTES,
   utf8ByteLength,
   VOICES,
 } from './protocol/blufi';
@@ -70,6 +71,13 @@ import { detectAppMode } from './transport/modeDetect';
 import { NativeBleTransport } from './transport/nativeBle';
 import type { AppMode, R1Transport } from './transport/types';
 import { WebBluetoothTransport } from './transport/webBluetooth';
+import {
+  countCodePoints,
+  estimateTotalLongSpeakSec,
+  LongTtsPlayer,
+  type LongTtsProgress,
+  splitTextIntoTtsSegments,
+} from './tts/longTts';
 import { mountVirtualJoystick, type JoystickHandle } from './ui/joystick';
 
 type TabKey = 'drive' | 'voice' | 'matrix' | 'seq';
@@ -120,6 +128,7 @@ async function bootstrap() {
   });
   const runner = new SequenceRunner();
   const danceMusic = new DanceMusicPlayer();
+  const longTts = new LongTtsPlayer();
 
   // App UI State
   let activePhoneTab: TabKey = 'drive';
@@ -268,14 +277,24 @@ async function bootstrap() {
               <div class="card">
                 <div class="card-header">
                   <span class="card-title">让小帮 R1 说话</span>
-                  <span class="hint" id="tts-bytes">0 / ${SOFT_TTS_TEXT_BYTES} 字节</span>
+                  <span class="hint" id="tts-bytes">0 / ${MAX_LONG_TTS_CHARS} 字 · 0 段</span>
                 </div>
-                <textarea class="textarea" id="tts-input" placeholder="输入想让小帮 R1 说的话，例如：你好呀！">你好呀</textarea>
+                <textarea class="textarea textarea-long" id="tts-input" placeholder="输入想让小帮 R1 说的话，支持长故事/课文（最多 ${MAX_LONG_TTS_CHARS} 字，自动按标点分段连播）">你好呀</textarea>
+                <div class="tts-progress-bar" id="tts-progress-bar" style="display:none">
+                  <div class="tts-progress-top">
+                    <span class="tts-progress-label" id="tts-progress-label">正在播报第 1/1 段</span>
+                    <button class="btn btn-danger btn-sm" id="btn-stop-speak">⏹ 停止播报</button>
+                  </div>
+                  <div class="tts-progress-track">
+                    <div class="tts-progress-fill" id="tts-progress-fill" style="width:0%"></div>
+                  </div>
+                  <div class="tts-progress-preview" id="tts-progress-preview"></div>
+                </div>
                 <div class="row">
                   <button class="btn btn-primary" style="flex:1" id="btn-speak">🗣️ 发送播报</button>
                   <button class="btn btn-sm" id="btn-save-phrase">+ 存快捷语</button>
                 </div>
-                <div class="hint">提示：语音音频由小车走 Wi-Fi 从云端拉取，若收到回包但无声，请确认 R1 已连网。</div>
+                <div class="hint">提示：支持长文本自动分片与按标点分段连播；语音由小车走 Wi-Fi 拉取，若收到回包但无声，请确认 R1 已连网。</div>
               </div>
 
               <div class="card">
@@ -510,6 +529,11 @@ async function bootstrap() {
   const speedVal = document.getElementById('speed-val')!;
   const ttsInput = document.getElementById('tts-input') as HTMLTextAreaElement;
   const ttsBytesEl = document.getElementById('tts-bytes')!;
+  const ttsProgressBar = document.getElementById('tts-progress-bar')!;
+  const ttsProgressLabel = document.getElementById('tts-progress-label')!;
+  const ttsProgressFill = document.getElementById('tts-progress-fill')!;
+  const ttsProgressPreview = document.getElementById('tts-progress-preview')!;
+  const btnStopSpeak = document.getElementById('btn-stop-speak') as HTMLButtonElement;
   const btnSpeak = document.getElementById('btn-speak') as HTMLButtonElement;
   const btnAiChat = document.getElementById('btn-ai-chat') as HTMLButtonElement;
   const btnAiUnlock = document.getElementById('btn-ai-unlock') as HTMLButtonElement;
@@ -550,6 +574,24 @@ async function bootstrap() {
       danceMusic.stop();
     }
   };
+  const stopLongTts = (opts?: { sendResetIfSafe?: boolean }): boolean => {
+    const wasPlaying = longTts.stop();
+    if (
+      opts?.sendResetIfSafe &&
+      wasPlaying &&
+      controller.state === 'connected' &&
+      !controller.isDriving &&
+      !runner.isRunning
+    ) {
+      aiFlowEpoch++;
+      aiUnlockedThisConn = false;
+      aiTurnCount = 0;
+      syncAiControls();
+      // Safely send 0x40 reset to silence current robot speech without dropping BLE connection
+      void controller.resetRobot(false).catch(() => {});
+    }
+    return wasPlaying;
+  };
 
   // Sync tabs across phone & tablet breakpoints
   function syncTabs() {
@@ -584,6 +626,9 @@ async function bootstrap() {
       if (activePhoneTab === 'seq' && nextTab !== 'seq') {
         stopLocalActivityOnly();
       }
+      if (activePhoneTab === 'voice' && nextTab !== 'voice') {
+        stopLongTts();
+      }
       activePhoneTab = nextTab;
       if (activePhoneTab !== 'drive') activeTabletRightTab = activePhoneTab;
       syncTabs();
@@ -594,6 +639,9 @@ async function bootstrap() {
       const nextRight = btn.dataset.rtab as Exclude<TabKey, 'drive'>;
       if (activeTabletRightTab === 'seq' && nextRight !== 'seq') {
         stopLocalActivityOnly();
+      }
+      if (activeTabletRightTab === 'voice' && nextRight !== 'voice') {
+        stopLongTts();
       }
       activeTabletRightTab = nextRight;
       activePhoneTab = activeTabletRightTab;
@@ -678,6 +726,7 @@ async function bootstrap() {
     renderConnectionState();
     if (state === 'disconnected') {
       aiFlowEpoch++;
+      stopLongTts();
       stopAllMusic();
       resetDriveControl();
       aiUnlockedThisConn = false;
@@ -700,6 +749,7 @@ async function bootstrap() {
   });
   controller.onEmergencyStop((_source, isSelf) => {
     aiFlowEpoch++;
+    stopLongTts();
     stopAllMusic();
     resetDriveControl();
     motorReadout.textContent = '当前速度：左 0 / 右 0（已急停）';
@@ -717,6 +767,7 @@ async function bootstrap() {
   btnConnect.addEventListener('click', () => {
     if (controller.state === 'connected') {
       aiFlowEpoch++;
+      stopLongTts();
       stopAllMusic();
       resetDriveControl();
       if (runner.isRunning) {
@@ -739,6 +790,7 @@ async function bootstrap() {
   // Emergency stop buttons + lifecycle dead-man's switch
   const triggerEstop = async (source = 'local') => {
     aiFlowEpoch++;
+    stopLongTts();
     stopAllMusic();
     resetDriveControl();
     if (runner.isRunning) {
@@ -770,6 +822,7 @@ async function bootstrap() {
   // Lifecycle stop & native background release (ALWAYS stop preview & program music FIRST!)
   const stopLocalActivityOnly = () => {
     aiFlowEpoch++;
+    stopLongTts();
     stopAllMusic();
     const active = controller.isDriving || runner.isRunning;
     resetDriveControl();
@@ -1000,6 +1053,7 @@ async function bootstrap() {
     if (aiBusy) return;
     const myAiEpoch = ++aiFlowEpoch;
     const wasSeqRunning = runner.isRunning;
+    stopLongTts();
     stopAllMusic();
     resetDriveControl();
     if (wasSeqRunning) {
@@ -1040,6 +1094,7 @@ async function bootstrap() {
     if (aiBusy) return;
     const myAiEpoch = ++aiFlowEpoch;
     const wasSeqRunning = runner.isRunning;
+    stopLongTts();
     stopAllMusic();
     resetDriveControl();
     if (wasSeqRunning) {
@@ -1068,6 +1123,7 @@ async function bootstrap() {
     }
     if (aiBusy) return;
     aiFlowEpoch++;
+    stopLongTts();
     stopAllMusic();
     resetDriveControl();
     if (runner.isRunning) {
@@ -1091,13 +1147,43 @@ async function bootstrap() {
     }
   });
 
-  // Voice panel
+  // Voice panel (long TTS with BluFi fragmentation + punctuation segmentation + stop)
+  function renderTtsProgress(p: LongTtsProgress) {
+    if (p.active) {
+      ttsProgressBar.style.display = 'flex';
+      ttsProgressLabel.textContent = `正在播报第 ${p.currentIndex}/${p.total} 段`;
+      const pct = Math.min(100, Math.max(8, Math.round((p.currentIndex / Math.max(1, p.total)) * 100)));
+      ttsProgressFill.style.width = `${pct}%`;
+      ttsProgressPreview.textContent = p.currentText;
+      btnSpeak.textContent = '🗣️ 重新播报';
+    } else {
+      ttsProgressBar.style.display = 'none';
+      ttsProgressFill.style.width = '0%';
+      ttsProgressPreview.textContent = '';
+      btnSpeak.textContent = '🗣️ 发送播报';
+    }
+  }
+
+  longTts.onProgress(renderTtsProgress);
+
   function updateTtsCounter() {
-    const bytes = utf8ByteLength(ttsInput.value.trim());
-    const over = bytes > SOFT_TTS_TEXT_BYTES;
-    ttsBytesEl.textContent = `${bytes} / ${SOFT_TTS_TEXT_BYTES} 字节`;
+    const trimmed = ttsInput.value.trim();
+    const chars = countCodePoints(trimmed);
+    const over = chars > MAX_LONG_TTS_CHARS;
+    if (chars === 0) {
+      ttsBytesEl.textContent = `0 / ${MAX_LONG_TTS_CHARS} 字 · 0 段`;
+    } else if (over) {
+      ttsBytesEl.textContent = `${chars} / ${MAX_LONG_TTS_CHARS} 字（超出上限）`;
+    } else {
+      const { segments, totalSec } = estimateTotalLongSpeakSec(trimmed, { voice: selectedVoice });
+      const segInfo =
+        segments.length > 1
+          ? `预计 ${segments.length} 段 · 约 ${Math.round(totalSec)}s`
+          : `1 段 · ${utf8ByteLength(trimmed)} 字节`;
+      ttsBytesEl.textContent = `${chars} / ${MAX_LONG_TTS_CHARS} 字 · ${segInfo}`;
+    }
     ttsBytesEl.classList.toggle('byte-over', over);
-    btnSpeak.disabled = bytes === 0 || over;
+    btnSpeak.disabled = chars === 0 || over;
   }
 
   async function doSpeak(text: string) {
@@ -1105,9 +1191,41 @@ async function bootstrap() {
       showToast('请先连接小帮 R1', true);
       return;
     }
+    const trimmed = text.trim();
+    if (!trimmed) {
+      showToast('播报文本不能为空', true);
+      return;
+    }
+    const chars = countCodePoints(trimmed);
+    if (chars > MAX_LONG_TTS_CHARS) {
+      showToast(`长文本超出 ${MAX_LONG_TTS_CHARS} 字上限（当前 ${chars} 字）`, true);
+      return;
+    }
+    aiFlowEpoch++;
+    let totalSegments = 0;
     try {
-      await controller.speak(text, selectedVoice);
-      showToast(`已发送播报：${text.slice(0, 12)}`);
+      const result = await longTts.play(
+        trimmed,
+        selectedVoice,
+        async (seg, voice) => {
+          await controller.speak(seg, voice);
+        },
+        {
+          onSegmentSent: ({ index, total }) => {
+            totalSegments = total;
+            if (index === 1) {
+              if (total > 1) {
+                showToast(`开始长语音连播（共 ${total} 段）`);
+              } else {
+                showToast(`已发送播报：${trimmed.slice(0, 12)}`);
+              }
+            }
+          },
+        }
+      );
+      if (result === 'completed' && totalSegments > 1) {
+        showToast(`长语音连播完成（共 ${totalSegments} 段）`);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -1115,6 +1233,11 @@ async function bootstrap() {
 
   ttsInput.addEventListener('input', updateTtsCounter);
   btnSpeak.addEventListener('click', () => void doSpeak(ttsInput.value));
+  btnStopSpeak.addEventListener('click', () => {
+    if (stopLongTts({ sendResetIfSafe: true })) {
+      showToast('已停止播报');
+    }
+  });
 
   document.getElementById('btn-save-phrase')!.addEventListener('click', () => {
     const text = ttsInput.value.trim();
@@ -1123,8 +1246,8 @@ async function bootstrap() {
       return;
     }
     const bytes = utf8ByteLength(text);
-    if (bytes > SOFT_TTS_TEXT_BYTES) {
-      showToast(`快捷语超过 ${SOFT_TTS_TEXT_BYTES} 字节上限`, true);
+    if (bytes > SAFE_TTS_SEGMENT_BYTES) {
+      showToast(`快捷语超过 ${SAFE_TTS_SEGMENT_BYTES} 字节上限`, true);
       return;
     }
     if (DEFAULT_PHRASES.includes(text) || customPhrases.includes(text)) {
@@ -1147,18 +1270,20 @@ async function bootstrap() {
         selectedVoice = b.dataset.voice!;
         saveVoice(selectedVoice);
         renderVoices();
+        updateTtsCounter();
       });
     });
   }
 
   function renderPhrases() {
     const presetsHtml = DEFAULT_PHRASES.map(
-      (p) => `<button class="chip" data-phrase="${escapeHtml(p)}">${escapeHtml(p)}</button>`
+      (p) =>
+        `<button class="chip" data-phrase="${escapeHtml(p)}" title="${escapeHtml(p)}"><span class="chip-text">${escapeHtml(p)}</span></button>`
     ).join('');
     const customHtml = customPhrases
       .map(
         (p, idx) =>
-          `<span class="chip" data-phrase="${escapeHtml(p)}">${escapeHtml(p)}<button class="chip-del" data-del-phrase="${idx}" aria-label="删除">×</button></span>`
+          `<span class="chip" data-phrase="${escapeHtml(p)}" title="${escapeHtml(p)}"><span class="chip-text">${escapeHtml(p)}</span><button class="chip-del" data-del-phrase="${idx}" aria-label="删除">×</button></span>`
       )
       .join('');
     phraseChipsEl.innerHTML = presetsHtml + customHtml;
@@ -1716,8 +1841,8 @@ async function bootstrap() {
       const defaultWait = estimateSpeakDurationSec(defaultSpeak);
       seqAddHost.innerHTML = `
         <div class="step-add-form">
-          <label class="field-item"><span>播报台词（最多 ${SOFT_TTS_TEXT_BYTES} 字节）</span>
-            <input class="text-input" id="add-speak-text" value="${defaultSpeak}" />
+          <label class="field-item"><span>播报台词（支持长文本，最多 ${MAX_LONG_TTS_CHARS} 字，自动分片分段连播）</span>
+            <textarea class="textarea" id="add-speak-text" rows="2">${defaultSpeak}</textarea>
           </label>
           <div class="field-row">
             <label class="field-item"><span>音色</span>
@@ -1726,7 +1851,7 @@ async function bootstrap() {
               </select>
             </label>
             <label class="field-item"><span>等待播完(秒)</span>
-              <input class="text-input" id="add-speak-wait" type="number" step="0.5" min="0.5" max="30" value="${defaultWait}" />
+              <input class="text-input" id="add-speak-wait" type="number" step="0.5" min="0.5" max="600" value="${defaultWait}" />
             </label>
           </div>
           <div class="row">
@@ -1735,11 +1860,22 @@ async function bootstrap() {
           </div>
         </div>
       `;
-      const txtEl = document.getElementById('add-speak-text') as HTMLInputElement;
+      const txtEl = document.getElementById('add-speak-text') as HTMLTextAreaElement;
+      const voiceEl = document.getElementById('add-speak-voice') as HTMLSelectElement;
       const waitEl = document.getElementById('add-speak-wait') as HTMLInputElement;
-      txtEl.addEventListener('input', () => {
-        waitEl.value = String(estimateSpeakDurationSec(txtEl.value));
-      });
+      const syncSeqSpeakEstimate = () => {
+        const val = txtEl.value.trim();
+        if (!val) return;
+        const segs = splitTextIntoTtsSegments(val, { voice: voiceEl.value });
+        if (segs.length <= 1) {
+          waitEl.value = String(estimateSpeakDurationSec(val));
+        } else {
+          const { totalSec } = estimateTotalLongSpeakSec(val, { voice: voiceEl.value });
+          waitEl.value = String(Math.min(600, Math.ceil(totalSec)));
+        }
+      };
+      txtEl.addEventListener('input', syncSeqSpeakEstimate);
+      voiceEl.addEventListener('change', syncSeqSpeakEstimate);
       document.getElementById('btn-confirm-add')!.addEventListener('click', () => {
         if (seqSteps.length >= MAX_SEQUENCE_STEPS) {
           showToast(`单个节目最多 ${MAX_SEQUENCE_STEPS} 个步骤`, true);
@@ -1750,16 +1886,20 @@ async function bootstrap() {
           showToast('台词不能为空', true);
           return;
         }
-        const bytes = utf8ByteLength(text);
-        if (bytes > SOFT_TTS_TEXT_BYTES) {
-          showToast(`台词超过 ${SOFT_TTS_TEXT_BYTES} 字节安全上限（当前 ${bytes} 字节）`, true);
+        const chars = countCodePoints(text);
+        if (chars > MAX_LONG_TTS_CHARS) {
+          showToast(`台词超过 ${MAX_LONG_TTS_CHARS} 字上限（当前 ${chars} 字）`, true);
           return;
         }
-        const voice = (document.getElementById('add-speak-voice') as HTMLSelectElement).value;
+        const voice = voiceEl.value;
         const parsedWait = Number(waitEl.value);
+        const fallbackWait =
+          splitTextIntoTtsSegments(text, { voice }).length > 1
+            ? estimateTotalLongSpeakSec(text, { voice }).totalSec
+            : estimateSpeakDurationSec(text);
         const waitSec = Math.max(
           0.5,
-          Math.min(30, Number.isFinite(parsedWait) && parsedWait > 0 ? parsedWait : estimateSpeakDurationSec(text))
+          Math.min(600, Number.isFinite(parsedWait) && parsedWait > 0 ? parsedWait : fallbackWait)
         );
         seqSteps.push({ id: makeStepId(), type: 'speak', text, voice, waitSec });
         persistSeqDraft();
@@ -1965,6 +2105,7 @@ async function bootstrap() {
       return;
     }
     aiFlowEpoch++;
+    stopLongTts();
     const myRunGen = ++seqRunGen;
     // Synchronously unlock & start AudioContext inside user click gesture (Android WebView autoplay requirement)
     const musicToken = seqBgmId !== 'none' ? danceMusic.start(seqBgmId, 'program') : 0;
@@ -2084,6 +2225,7 @@ async function bootstrap() {
       return;
     }
     aiFlowEpoch++;
+    stopLongTts();
     stopAllMusic();
     resetDriveControl();
     if (runner.isRunning) {
@@ -2122,6 +2264,7 @@ async function bootstrap() {
   const switchNativeDevice = async (opts: { acceptAllDevices?: boolean }) => {
     if (controller.state === 'connecting' || controller.isDisconnecting) return;
     drawerBackdrop.classList.remove('open');
+    stopLongTts();
     stopAllMusic();
     // Stop & safely disconnect old R1 BEFORE picking/switching device so old robot cannot keep moving!
     if (controller.state === 'connected') {
@@ -2157,6 +2300,7 @@ async function bootstrap() {
     }
     // Web Bluetooth: MUST keep synchronous user gesture chain into requestDevice()
     drawerBackdrop.classList.remove('open');
+    stopLongTts();
     stopAllMusic();
     resetDriveControl();
     if (runner.isRunning) {
@@ -2175,6 +2319,7 @@ async function bootstrap() {
 
   document.getElementById('btn-settings')!.addEventListener('click', () => {
     aiFlowEpoch++;
+    stopLongTts();
     stopAllMusic();
     const wasRunning = runner.isRunning;
     const wasDriving = controller.isDriving;

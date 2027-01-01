@@ -1,13 +1,15 @@
 import {
   bytesToHex,
+  DEFAULT_BLUFI_MAX_CHUNK,
   DEFAULT_NAME_PREFIX,
+  encodeBlufiFrames,
   encodeStopPayload,
+  MAX_FRAGMENTED_PAYLOAD_BYTES,
   UUID_NOTIFY,
   UUID_SERVICE,
   UUID_WRITE,
-  wrapBlufiFrame,
 } from '../protocol/blufi';
-import { UserCancelError } from './errors';
+import { FragmentTransferError, PayloadTooLargeError, UserCancelError } from './errors';
 import type { ConnectOptions, R1Transport, TransportWriteOptions } from './types';
 
 export { UserCancelError };
@@ -62,6 +64,7 @@ export class WebBluetoothTransport implements R1Transport {
   readonly mode = 'web-bluetooth' as const;
 
   private readonly bluetoothProvider?: () => NavigatorBluetoothLike | undefined;
+  private readonly maxChunk: number;
   private device: BluetoothDeviceLike | null = null;
   private writeChar: BluetoothCharacteristicLike | null = null;
   private notifyChar: BluetoothCharacteristicLike | null = null;
@@ -72,8 +75,12 @@ export class WebBluetoothTransport implements R1Transport {
   private disconnectListeners = new Set<(reason?: string) => void>();
   private estopListeners = new Set<(source: string, isSelf: boolean) => void>();
 
-  constructor(bluetoothProvider?: () => NavigatorBluetoothLike | undefined) {
+  constructor(
+    bluetoothProvider?: () => NavigatorBluetoothLike | undefined,
+    opts?: { maxChunk?: number }
+  ) {
     this.bluetoothProvider = bluetoothProvider;
+    this.maxChunk = opts?.maxChunk ?? DEFAULT_BLUFI_MAX_CHUNK;
   }
 
   private boundOnNotify = (ev: Event) => {
@@ -214,24 +221,52 @@ export class WebBluetoothTransport implements R1Transport {
     if (!this.isConnected || !writeChar) {
       throw new Error('小帮 R1 尚未连接');
     }
-    const frame = wrapBlufiFrame(payload, this.seq);
-    const reliable = options.emergency || options.reliable !== false;
-    const props = writeChar.properties;
-
-    if (!reliable && props?.writeWithoutResponse && writeChar.writeValueWithoutResponse) {
-      await writeChar.writeValueWithoutResponse(frame);
-    } else if (writeChar.writeValueWithResponse) {
-      await writeChar.writeValueWithResponse(frame);
-    } else if (writeChar.writeValueWithoutResponse) {
-      await writeChar.writeValueWithoutResponse(frame);
-    } else if (writeChar.writeValue) {
-      await writeChar.writeValue(frame);
-    } else {
-      throw new Error('蓝牙写特征不可用');
+    if (payload.length === 0 || payload.length > MAX_FRAGMENTED_PAYLOAD_BYTES) {
+      throw new PayloadTooLargeError(
+        `单条指令超限：最多允许 ${MAX_FRAGMENTED_PAYLOAD_BYTES} 字节，本次 ${payload.length} 字节`
+      );
     }
 
-    if (gen === this.connGen && this.isConnected) {
-      this.seq = (this.seq + 1) & 0xff;
+    const frames = encodeBlufiFrames(payload, this.seq, this.maxChunk);
+    // Multi-fragment transfers ALWAYS require write-with-response so no fragment is silently lost
+    const reliable = frames.length > 1 || options.emergency || options.reliable !== false;
+    const props = writeChar.properties;
+
+    for (let i = 0; i < frames.length; i++) {
+      if (gen !== this.connGen || !this.isConnected || this.writeChar !== writeChar) {
+        throw i > 0
+          ? new FragmentTransferError('分片发送期间蓝牙已断开', true)
+          : new Error('小帮 R1 尚未连接');
+      }
+      if (options.signal?.aborted) {
+        throw new FragmentTransferError('分片发送已被中止', i > 0);
+      }
+
+      const frame = frames[i];
+      try {
+        if (!reliable && props?.writeWithoutResponse && writeChar.writeValueWithoutResponse) {
+          await writeChar.writeValueWithoutResponse(frame);
+        } else if (writeChar.writeValueWithResponse) {
+          await writeChar.writeValueWithResponse(frame);
+        } else if (writeChar.writeValueWithoutResponse) {
+          await writeChar.writeValueWithoutResponse(frame);
+        } else if (writeChar.writeValue) {
+          await writeChar.writeValue(frame);
+        } else {
+          throw new Error('蓝牙写特征不可用');
+        }
+      } catch (err) {
+        if (i > 0) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new FragmentTransferError(msg, true);
+        }
+        throw err;
+      }
+
+      if (gen === this.connGen && this.isConnected) {
+        this.seq = (this.seq + 1) & 0xff;
+      }
+      options.onFragmentSent?.();
     }
   }
 

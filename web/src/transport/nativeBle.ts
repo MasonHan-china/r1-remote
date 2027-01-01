@@ -1,15 +1,17 @@
 import {
   bytesToHex,
   DEFAULT_NAME_PREFIX,
+  encodeBlufiFrames,
   encodeStopPayload,
+  MAX_FRAGMENTED_PAYLOAD_BYTES,
   MAX_PAYLOAD_BYTES,
   UUID_NOTIFY,
   UUID_SERVICE,
   UUID_WRITE,
-  wrapBlufiFrame,
 } from '../protocol/blufi';
 import {
   ConnectStaleError,
+  FragmentTransferError,
   PayloadTooLargeError,
   TeardownFailedError,
   TransportTimeoutError,
@@ -279,7 +281,7 @@ export class NativeBleTransport implements R1Transport {
     await this.teardownActiveGatt(ble, true);
   }
 
-  async sendPayload(payload: Uint8Array, _options: TransportWriteOptions = {}): Promise<void> {
+  async sendPayload(payload: Uint8Array, options: TransportWriteOptions = {}): Promise<void> {
     const gen = this.activeConnGen;
     const devId = this.activeDeviceId;
     const ble = this.client;
@@ -287,28 +289,60 @@ export class NativeBleTransport implements R1Transport {
       throw new Error('小帮 R1 尚未连接');
     }
 
-    // Hard MTU validation (ATT 3B + BluFi 4B = 7B overhead); non-fatal so BLE stays alive
-    const maxAllowed = maxPayloadForMtu(this.mtu);
-    if (payload.length > maxAllowed) {
+    if (payload.length === 0 || payload.length > MAX_FRAGMENTED_PAYLOAD_BYTES) {
       throw new PayloadTooLargeError(
-        `单帧超限：当前蓝牙 MTU(${this.mtu}) 最多允许 ${maxAllowed} 字节，本次 ${payload.length} 字节，请缩短文字后重试`
+        `单条指令超限：最多允许 ${MAX_FRAGMENTED_PAYLOAD_BYTES} 字节，本次 ${payload.length} 字节`
       );
     }
 
-    const frame = wrapBlufiFrame(payload, this.seq);
-    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-
-    try {
-      await ble.write(devId, UUID_SERVICE, UUID_WRITE, view, {
-        timeout: this.writeTimeoutMs,
-      });
-    } catch (err) {
-      throw mapNativeWriteError(err, this.writeTimeoutMs);
+    // Hard per-frame MTU alignment (ATT 3B + BluFi 4B = 7B overhead); BluFi splits payloads > maxChunk
+    const maxChunk = maxPayloadForMtu(this.mtu);
+    if (maxChunk < 3) {
+      throw new PayloadTooLargeError(
+        `当前蓝牙 MTU(${this.mtu}) 过小，无法发送 BluFi 帧`
+      );
     }
 
-    // Increment seq ONLY if write succeeded AND still belongs to the exact same physical connection
-    if (gen === this.activeConnGen && this.activeDeviceId === devId) {
-      this.seq = (this.seq + 1) & 0xff;
+    const frames = encodeBlufiFrames(payload, this.seq, maxChunk);
+    const maxAttValueLen = Math.max(0, this.mtu - ATT_WRITE_OVERHEAD);
+    for (const f of frames) {
+      if (f.length > maxAttValueLen) {
+        throw new PayloadTooLargeError(
+          `分片帧长超限：帧长 ${f.length} > ATT 上限 ${maxAttValueLen}（MTU=${this.mtu}）`
+        );
+      }
+    }
+
+    for (let i = 0; i < frames.length; i++) {
+      if (gen !== this.activeConnGen || this.activeDeviceId !== devId) {
+        throw i > 0
+          ? new FragmentTransferError('分片发送期间蓝牙已断开', true)
+          : new Error('小帮 R1 尚未连接');
+      }
+      if (options.signal?.aborted) {
+        throw new FragmentTransferError('分片发送已被中止', i > 0);
+      }
+
+      const frame = frames[i];
+      const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+
+      try {
+        await ble.write(devId, UUID_SERVICE, UUID_WRITE, view, {
+          timeout: this.writeTimeoutMs,
+        });
+      } catch (err) {
+        const mapped = mapNativeWriteError(err, this.writeTimeoutMs);
+        if (i > 0 && !(mapped instanceof TransportTimeoutError)) {
+          throw new FragmentTransferError(mapped.message, true);
+        }
+        throw mapped;
+      }
+
+      // Increment seq ONLY if write succeeded AND still belongs to the exact same physical connection
+      if (gen === this.activeConnGen && this.activeDeviceId === devId) {
+        this.seq = (this.seq + 1) & 0xff;
+      }
+      options.onFragmentSent?.();
     }
   }
 

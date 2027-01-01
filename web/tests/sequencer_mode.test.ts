@@ -363,6 +363,46 @@ describe('SequenceRunner integrated with real R1Controller (Bridge mode)', () =>
       expect(failCtrl.state).toBe('disconnected');
     }
   });
+
+  it('executes long multi-segment speak steps inside Sequencer with BGM ducking and immediate mid-speak abort', async () => {
+    const mock = createBridgeMock();
+    const ctrl = new R1Controller(mock);
+    const runner = new SequenceRunner();
+
+    const longStory =
+      '从前有一只聪明的小机器人，名叫帮帮号。它最喜欢和小朋友们一起探索科学世界！' +
+      '有一天早晨，阳光照进窗台，帮帮号打开了点阵屏上的大笑脸。' +
+      '它说：“今天我们去院子里观察蚂蚁搬家吧！”小朋友开心地鼓起掌来。' +
+      '他们沿着花坛慢慢走，看到一队小蚂蚁排着整齐的队伍搬运面包屑；每一只都特别努力。';
+
+    const speakStates: boolean[] = [];
+    const runP = runner.run(
+      [{ id: 'long1', type: 'speak', text: longStory, voice: 'longqiang_v2', waitSec: 40 }],
+      ctrl,
+      { onSpeakStateChange: (s) => speakStates.push(s) }
+    );
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await runP).toBe('completed');
+    expect(mock.sent.filter((h) => h.startsWith('430c')).length).toBeGreaterThanOrEqual(2);
+    expect(speakStates).toEqual([true, false]);
+
+    // Mid-speak abort cancels remaining segments immediately and restores ducking
+    const abortMock = createBridgeMock();
+    const abortCtrl = new R1Controller(abortMock);
+    const abortStates: boolean[] = [];
+    const abortP = runner.run(
+      [{ id: 'long2', type: 'speak', text: longStory, voice: 'longqiang_v2', waitSec: 40 }],
+      abortCtrl,
+      { onSpeakStateChange: (s) => abortStates.push(s) }
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    expect(abortMock.sent.length).toBe(1);
+    runner.abort({ stopRobot: false, emitEstop: false });
+    expect(await abortP).toBe('aborted');
+    expect(abortStates).toEqual([true, false]);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(abortMock.sent.length).toBe(1);
+  });
 });
 
 describe('detectAppMode', () => {

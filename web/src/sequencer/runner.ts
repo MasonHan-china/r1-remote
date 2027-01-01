@@ -1,5 +1,6 @@
 import type { MusicTrackId } from '../audio/danceMusic';
 import { asciiToGrid, estimateSpeakDurationSec, PRESET_FACES } from '../protocol/blufi';
+import { estimateSegmentSpeakMs, splitTextIntoTtsSegments } from '../tts/longTts';
 
 export type MoveDirection = 'forward' | 'backward' | 'left' | 'right' | 'arc_left' | 'arc_right';
 export type SequenceRunResult = 'completed' | 'aborted';
@@ -61,7 +62,7 @@ export function estimateSequenceDurationSec(steps: readonly SequenceStep[]): num
     if (s.type === 'move') {
       total += Math.max(0.1, Math.min(10, Number.isFinite(s.durationSec) ? s.durationSec : 0.5));
     } else if (s.type === 'speak') {
-      total += Math.max(0.5, Math.min(30, Number.isFinite(s.waitSec) ? s.waitSec : 3));
+      total += Math.max(0.5, Math.min(600, Number.isFinite(s.waitSec) ? s.waitSec : 3));
     } else if (s.type === 'face') {
       total += 0.4;
     } else if (s.type === 'text') {
@@ -564,9 +565,26 @@ export class SequenceRunner {
         } else if (step.type === 'speak') {
           hooks.onSpeakStateChange?.(true);
           try {
-            await target.speak(step.text, step.voice);
-            const waitSec = Math.max(0.5, Math.min(30, step.waitSec));
-            await abortableSleep(waitSec * 1000, signal);
+            const segments = splitTextIntoTtsSegments(step.text, { voice: step.voice });
+            const totalTargetWaitMs = Math.max(500, Math.min(600_000, step.waitSec * 1000));
+            if (segments.length <= 1) {
+              await target.speak(segments[0] ?? step.text, step.voice);
+              await abortableSleep(totalTargetWaitMs, signal);
+            } else {
+              let elapsedWaitMs = 0;
+              for (let si = 0; si < segments.length; si++) {
+                if (signal.aborted) break;
+                await target.speak(segments[si], step.voice);
+                if (signal.aborted) break;
+                const estMs = estimateSegmentSpeakMs(segments[si]);
+                const segWaitMs =
+                  si < segments.length - 1
+                    ? estMs
+                    : Math.max(500, Math.max(estMs, totalTargetWaitMs - elapsedWaitMs));
+                elapsedWaitMs += segWaitMs;
+                await abortableSleep(segWaitMs, signal);
+              }
+            }
           } finally {
             hooks.onSpeakStateChange?.(false);
           }

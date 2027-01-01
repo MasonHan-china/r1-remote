@@ -5,6 +5,8 @@ export type ConnectionState = 'disconnected' | 'connecting' | 'connected';
 export interface TransportWriteOptions {
   reliable?: boolean;
   emergency?: boolean;
+  signal?: AbortSignal;
+  onFragmentSent?: () => void;
 }
 
 export interface ConnectOptions {

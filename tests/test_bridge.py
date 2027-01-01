@@ -5,6 +5,14 @@ from pathlib import Path
 
 from aiohttp.test_utils import AioHTTPTestCase
 
+from bridge.blufi import (
+    BLUFI_CTRL_FRAG,
+    BLUFI_CTRL_NONE,
+    MAX_FRAGMENTED_PAYLOAD_BYTES,
+    SAFE_TTS_SEGMENT_BYTES,
+    encode_blufi_frames,
+    split_tts_segments,
+)
 from bridge.net import is_valid_lan_ipv4, parse_ifconfig_ipv4, select_best_lan_ip
 from bridge.server import (
     R1BridgeCore,
@@ -13,6 +21,7 @@ from bridge.server import (
     validate_payload,
     wrap_blufi_frame,
 )
+from r1 import R1Robot
 
 
 class FakeBleAdapter:
@@ -22,6 +31,8 @@ class FakeBleAdapter:
         always_fail_write: bool = False,
         write_delay: float = 0.0,
         hang_write: bool = False,
+        mtu_size: int | None = None,
+        fail_on_write_index: int | None = None,
     ):
         self._connected = False
         self._name: str | None = None
@@ -30,6 +41,9 @@ class FakeBleAdapter:
         self.always_fail_write = always_fail_write
         self.write_delay = write_delay
         self.hang_write = hang_write
+        self.mtu_size = mtu_size
+        self.fail_on_write_index = fail_on_write_index
+        self._write_counter = 0
         self.disconnect_calls = 0
         self.on_notify = None
         self.on_disconnect = None
@@ -57,12 +71,15 @@ class FakeBleAdapter:
         self._name = None
 
     async def write_frame(self, frame: bytes) -> None:
+        self._write_counter += 1
         if self.hang_write:
             await asyncio.sleep(10.0)
         if self.write_delay > 0:
             await asyncio.sleep(self.write_delay)
         if self.always_fail_write:
             raise RuntimeError("persistent ble write error")
+        if self.fail_on_write_index is not None and self._write_counter == self.fail_on_write_index:
+            raise RuntimeError("mid-fragment write failure")
         if self.fail_once:
             self.fail_once = False
             raise RuntimeError("transient ble write failure")
@@ -96,6 +113,8 @@ en0: flags=8863<UP,BROADCAST> mtu 1500
         validate_payload(bytes([0x42, 0]))
         validate_payload(bytes([0x42, 5]))
         validate_payload(bytes([0x43, 1, 0x61, 0x62]))
+        # 0x43 fragmented payload allowed up to MAX_FRAGMENTED_PAYLOAD_BYTES (1024)
+        validate_payload(bytes([0x43, 12]) + b"longqiang_v2" + b"a" * (MAX_FRAGMENTED_PAYLOAD_BYTES - 14))
         validate_payload(bytes([0x44]))
         validate_payload(bytes([0x45, 14, 7, 1]))
         validate_payload(bytes([0x46, 3, 0x48, 0x69]))
@@ -105,6 +124,7 @@ en0: flags=8863<UP,BROADCAST> mtu 1500
         # Disallowed opcodes & empty/oversize payloads
         for bad in (
             b"",
+            bytes([0x43, 12]) + b"longqiang_v2" + b"a" * (MAX_FRAGMENTED_PAYLOAD_BYTES - 13),
             bytes([0x46, 3]) + b"a" * 254,
             bytes([0x42]),                # 0x42 missing roleId
             bytes([0x42, 0x01, 0x02]),    # 0x42 must be 2B
@@ -132,6 +152,37 @@ en0: flags=8863<UP,BROADCAST> mtu 1500
         self.assertTrue(is_same_origin(None, "192.168.1.10:8765"))
         self.assertTrue(is_same_origin("http://192.168.1.10:8765", "192.168.1.10:8765"))
         self.assertFalse(is_same_origin("https://evil.example", "192.168.1.10:8765"))
+
+    def test_blufi_fragmentation_and_long_tts_segmentation(self):
+        # Verified 269B payload at max_chunk=178, start_seq=9
+        text_255 = "石" * 85
+        payload = bytes([0x43, 12]) + b"longqiang_v2" + text_255.encode("utf-8")
+        self.assertEqual(len(payload), 269)
+        frames = encode_blufi_frames(payload, start_seq=9, max_chunk=178)
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0][:6], bytes([0x4D, BLUFI_CTRL_FRAG, 9, 178, 269 & 0xFF, 269 >> 8]))
+        self.assertEqual(len(frames[0]), 182)
+        self.assertEqual(frames[1][:4], bytes([0x4D, BLUFI_CTRL_NONE, 10, 93]))
+        self.assertEqual(len(frames[1]), 97)
+        # Reassemble and compare exact bytes
+        reassembled = frames[0][6:] + frames[1][4:]
+        self.assertEqual(reassembled, payload)
+
+        # 3+ fragments with seq rollover 255 -> 0 -> 1
+        payload_500 = bytes(range(256)) + bytes(range(244))
+        frames_3 = encode_blufi_frames(payload_500, start_seq=255, max_chunk=178)
+        self.assertEqual(len(frames_3), 3)
+        self.assertEqual([f[2] for f in frames_3], [255, 0, 1])
+        self.assertEqual([f[1] for f in frames_3], [0x10, 0x10, 0x00])
+        self.assertEqual(frames_3[0][4:6], bytes([500 & 0xFF, 500 >> 8]))
+        self.assertEqual(frames_3[1][4:6], bytes([(500 - 176) & 0xFF, (500 - 176) >> 8]))
+        self.assertEqual(frames_3[0][6:] + frames_3[1][6:] + frames_3[2][4:], payload_500)
+
+        # Long TTS segmentation respects UTF-8 byte ceiling & emoji safety
+        segs = split_tts_segments("🚀" * 100, max_bytes=SAFE_TTS_SEGMENT_BYTES)
+        self.assertEqual(segs, ["🚀" * 60, "🚀" * 40])
+        for s in segs:
+            self.assertLessEqual(len(s.encode("utf-8")), SAFE_TTS_SEGMENT_BYTES)
 
 
 class BridgeCoreTests(unittest.IsolatedAsyncioTestCase):
@@ -450,6 +501,90 @@ class BridgeCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(core.seq, 0)
         self.assertIsNone(core.active_driver_id)
 
+    async def test_fragmented_payload_atomic_under_lock_and_clean_teardown_on_mid_fragment_estop_or_error(self):
+        # 1. Atomicity: 3-fragment 0x43 payload cannot be interleaved by concurrent motor heartbeat!
+        ble = FakeBleAdapter(write_delay=0.02, mtu_size=185)
+        core = R1BridgeCore(ble, watchdog_sec=1.0)
+        await core.connect_ble()
+
+        payload_400 = bytes([0x43, 12]) + b"longqiang_v2" + b"a" * 386
+        t_tts = asyncio.create_task(core.send_payload("c1", payload_400))
+        await asyncio.sleep(0.005)
+        t_motor = asyncio.create_task(core.send_payload("c2", bytes([0x41, 50, 50])))
+        await asyncio.gather(t_tts, t_motor)
+
+        self.assertEqual(len(ble.frames), 4)
+        self.assertEqual([f[1] for f in ble.frames[:3]], [0x10, 0x10, 0x00])
+        self.assertEqual([f[2] for f in ble.frames], [0, 1, 2, 3])
+        self.assertEqual(ble.frames[3][4:], bytes([0x41, 50, 50]))
+        await core.shutdown()
+
+        # 2. Mid-fragment emergency stop aborts frag#1..2 AND disconnects BLE to wipe half-packet!
+        ble_es = FakeBleAdapter(write_delay=0.03, mtu_size=185)
+        core_es = R1BridgeCore(ble_es, watchdog_sec=1.0)
+        await core_es.connect_ble()
+        events: list[dict] = []
+
+        async def cap(m):
+            events.append(m)
+
+        core_es.register_client("c1", cap)
+        t_tts2 = asyncio.create_task(core_es.send_payload("c1", payload_400))
+        await asyncio.sleep(0.01)
+        t_es = asyncio.create_task(core_es.emergency_stop("c2"))
+        with self.assertRaises(RuntimeError):
+            await t_tts2
+        await t_es
+        self.assertEqual(len(ble_es.frames), 1)
+        self.assertEqual(ble_es.frames[0][1], 0x10)
+        self.assertFalse(ble_es.is_connected)
+        self.assertEqual(core_es.seq, 0)
+        self.assertTrue(any(e.get("type") == "emergency_stop" for e in events))
+
+        # 3. Mid-fragment write error on frag#2 tears down BLE and resets seq=0
+        ble_err = FakeBleAdapter(mtu_size=185, fail_on_write_index=2)
+        core_err = R1BridgeCore(ble_err)
+        await core_err.connect_ble()
+        with self.assertRaises(RuntimeError):
+            await core_err.send_payload("c1", payload_400)
+        self.assertEqual(len(ble_err.frames), 1)
+        self.assertFalse(ble_err.is_connected)
+        self.assertEqual(core_err.seq, 0)
+
+        # 4. r1.py R1Robot uses BluFi multi-fragment frames and seq increment per fragment
+        class FakeBleak:
+            mtu_size = 185
+            is_connected = True
+
+            def __init__(self):
+                self.written: list[bytes] = []
+
+            async def write_gatt_char(self, _uuid, data, response=True):
+                self.written.append(bytes(data))
+
+        robot = R1Robot()
+        fake_bleak = FakeBleak()
+        robot.client = fake_bleak
+        await robot.send_payload(bytes([0x43, 12]) + b"longqiang_v2" + ("石" * 85).encode("utf-8"))
+        self.assertEqual(len(fake_bleak.written), 2)
+        self.assertEqual(fake_bleak.written[0][1], 0x10)
+        self.assertEqual(fake_bleak.written[1][1], 0x00)
+        self.assertEqual(robot.seq, 2)
+
+        # 5. Motor watchdog firing during slow multi-fragment write preempts remaining fragments!
+        ble_wd = FakeBleAdapter(write_delay=0.05, mtu_size=185)
+        core_wd = R1BridgeCore(ble_wd, watchdog_sec=0.03)
+        await core_wd.connect_ble()
+        await core_wd.send_payload("drv", bytes([0x41, 50, 50]))
+        t_long_wd = asyncio.create_task(core_wd.send_payload("c2", payload_400))
+        with self.assertRaises(RuntimeError):
+            await t_long_wd
+        await asyncio.sleep(0.05)
+        # Only initial motor frame + frag#0 written before watchdog preempted frag#1..2 and safely disconnected BLE
+        self.assertEqual(len(ble_wd.frames), 2)
+        self.assertFalse(ble_wd.is_connected)
+        self.assertEqual(core_wd.seq, 0)
+
 
 class BridgeHttpWsTests(AioHTTPTestCase):
     async def get_application(self):
@@ -551,6 +686,118 @@ class BridgeHttpWsTests(AioHTTPTestCase):
             self.assertEqual(r.status, 403)
         limited = await self.client.get("/ws?token=wrong")
         self.assertEqual(limited.status, 429)
+
+    async def test_single_client_ws_emergency_stop_not_blocked_by_inflight_fragmented_payload(self):
+        self.ble.mtu_size = 185
+        self.ble.write_delay = 0.04
+        payload_400 = bytes([0x43, 12]) + b"longqiang_v2" + b"a" * 386
+
+        async with self.client.ws_connect("/ws?token=abc123") as ws:
+            _init_status = await ws.receive_json()
+            await ws.send_json({"id": "c1", "type": "connect_ble"})
+            for _ in range(4):
+                m = await ws.receive_json()
+                if m.get("type") == "ack" and m.get("id") == "c1":
+                    self.assertTrue(m["ok"])
+                    break
+
+            # Send 3-fragment payload, then IMMEDIATELY send emergency_stop on the SAME WebSocket!
+            await ws.send_json({"id": "p1", "type": "payload", "hex": payload_400.hex()})
+            await asyncio.sleep(0.015)
+            await ws.send_json({"id": "e1", "type": "emergency_stop"})
+
+            got_estop_ack = False
+            got_estop_broadcast = False
+            got_payload_fail = False
+            for _ in range(10):
+                m = await ws.receive_json(timeout=1.0)
+                if m.get("type") == "ack" and m.get("id") == "e1":
+                    got_estop_ack = bool(m.get("ok"))
+                elif m.get("type") == "ack" and m.get("id") == "p1":
+                    got_payload_fail = not bool(m.get("ok"))
+                elif m.get("type") == "emergency_stop":
+                    got_estop_broadcast = True
+                if got_estop_ack and got_estop_broadcast and got_payload_fail:
+                    break
+
+            self.assertTrue(got_estop_ack)
+            self.assertTrue(got_estop_broadcast)
+            self.assertTrue(got_payload_fail)
+            # Only frag#0 reached wire; frag#1..2 aborted and BLE safely reset!
+            self.assertLessEqual(len(self.ble.frames), 1)
+            self.assertFalse(self.ble.is_connected)
+            self.assertEqual(self.core.seq, 0)
+
+    async def test_ws_disconnect_mid_fragment_tears_down_ble_and_normal_stop_drops_stale_queued_motor(self):
+        self.ble.mtu_size = 185
+        self.ble.write_delay = 0.04
+        payload_400 = bytes([0x43, 12]) + b"longqiang_v2" + b"a" * 386
+
+        # 1. WS disconnects mid-fragment (worker_task CancelledError) -> BLE MUST tear down & seq reset to 0!
+        async with self.client.ws_connect("/ws?token=abc123") as ws:
+            _st = await ws.receive_json()
+            await ws.send_json({"id": "c1", "type": "connect_ble"})
+            for _ in range(4):
+                m = await ws.receive_json()
+                if m.get("type") == "ack" and m.get("id") == "c1":
+                    break
+            await ws.send_json({"id": "p1", "type": "payload", "hex": payload_400.hex()})
+            await asyncio.sleep(0.015)  # frag#0 is mid-write inside worker_task
+        await asyncio.sleep(0.08)
+        self.assertFalse(self.ble.is_connected)
+        self.assertEqual(self.core.seq, 0)
+
+        # 2. Pipelined [slow_0x44, 0x41 60 60, 0x41 00 00]: queued 0x41 60 60 MUST be dropped so motor never restarts!
+        self.ble.frames.clear()
+        async with self.client.ws_connect("/ws?token=abc123") as ws:
+            _st = await ws.receive_json()
+            await ws.send_json({"id": "c2", "type": "connect_ble"})
+            for _ in range(4):
+                m = await ws.receive_json()
+                if m.get("type") == "ack" and m.get("id") == "c2":
+                    break
+            await ws.send_json({"id": "m0", "type": "payload", "hex": "44"})
+            await ws.send_json({"id": "m1", "type": "payload", "hex": "413c3c"})
+            await ws.send_json({"id": "m2", "type": "payload", "hex": "410000"})
+            acks = {}
+            for _ in range(10):
+                m = await ws.receive_json(timeout=1.0)
+                if m.get("type") == "ack" and m.get("id") in ("m0", "m1", "m2"):
+                    acks[m["id"]] = m["ok"]
+                if len(acks) == 3:
+                    break
+            self.assertEqual(acks, {"m0": True, "m1": True, "m2": True})
+            payloads_sent = [f[4:] for f in self.ble.frames]
+            self.assertNotIn(bytes([0x41, 0x3C, 0x3C]), payloads_sent)
+            self.assertEqual(payloads_sent[-1], bytes([0x41, 0, 0]))
+
+        # 3. Idle observer sending (0,0) MUST NOT abort another client's multi-fragment 0x43 or disconnect BLE!
+        await asyncio.sleep(0.03)
+        self.ble.frames.clear()
+        self.ble.write_delay = 0.02
+        async with (
+            self.client.ws_connect("/ws?token=abc123") as ws_tts,
+            self.client.ws_connect("/ws?token=abc123") as ws_obs,
+        ):
+            _s1 = await ws_tts.receive_json()
+            _s2 = await ws_obs.receive_json()
+            await ws_tts.send_json({"id": "long_ok", "type": "payload", "hex": payload_400.hex()})
+            await asyncio.sleep(0.01)
+            await ws_obs.send_json({"id": "obs_stop", "type": "payload", "hex": "410000"})
+            tts_ok = None
+            for _ in range(8):
+                m = await ws_tts.receive_json(timeout=1.0)
+                if m.get("type") == "ack" and m.get("id") == "long_ok":
+                    tts_ok = m["ok"]
+                    break
+            self.assertTrue(tts_ok)
+            self.assertTrue(self.ble.is_connected)
+            self.assertEqual([f[1] for f in self.ble.frames[:3]], [0x10, 0x10, 0x00])
+
+        # 4. r1.py text() enforces 253B scroll-text limit
+        r = R1Robot()
+        with self.assertRaises(ValueError):
+            await r.text("a" * 254)
 
 
 if __name__ == "__main__":

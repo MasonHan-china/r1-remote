@@ -10,6 +10,7 @@ export type LowLevelWriter = (
 export interface CommandQueueOptions {
   motorIntervalMs?: number;
   writeTimeoutMs?: number;
+  computeTimeoutMs?: (payload: Uint8Array) => number;
   now?: () => number;
   onWriteError?: (err: Error) => void;
 }
@@ -26,6 +27,7 @@ export class CommandQueue {
   private readonly writer: LowLevelWriter;
   private readonly motorIntervalMs: number;
   private readonly writeTimeoutMs: number;
+  private readonly computeTimeoutMs?: (payload: Uint8Array) => number;
   private readonly now: () => number;
   private readonly onWriteError?: (err: Error) => void;
 
@@ -38,12 +40,14 @@ export class CommandQueue {
   private motorTimer: ReturnType<typeof setTimeout> | null = null;
   private lastMotorSentAt = 0;
   private inFlight = false;
+  private inFlightAbort: AbortController | null = null;
   private sessionGen = 0;
 
   constructor(writer: LowLevelWriter, options: CommandQueueOptions = {}) {
     this.writer = writer;
     this.motorIntervalMs = options.motorIntervalMs ?? 90;
     this.writeTimeoutMs = options.writeTimeoutMs ?? 1500;
+    this.computeTimeoutMs = options.computeTimeoutMs;
     this.now = options.now ?? (() => Date.now());
     this.onWriteError = options.onWriteError;
   }
@@ -120,6 +124,10 @@ export class CommandQueue {
   emergencyStop(stopPayload: Uint8Array = encodeStopPayload()): Promise<void> {
     this.clearPendingMotor();
     this.lastMotorSentAt = 0;
+    // Immediately signal any in-flight multi-fragment write to abort remaining fragments
+    if (this.inFlightAbort && !this.inFlightAbort.signal.aborted) {
+      this.inFlightAbort.abort();
+    }
     const dropped = this.normalQueue.filter((t) => !t.emergency);
     this.normalQueue = this.normalQueue.filter((t) => t.emergency);
     for (const task of dropped) {
@@ -160,13 +168,20 @@ export class CommandQueue {
     this.normalQueue = kept;
   }
 
-  reset(reason = '连接已重置'): void {
+  reset(reason = '连接已重置', options?: { resolveEmergency?: boolean }): void {
     // Advance sessionGen so any stale in-flight write resolving/rejecting later never fires onWriteError
     this.sessionGen++;
+    if (this.inFlightAbort && !this.inFlightAbort.signal.aborted) {
+      this.inFlightAbort.abort();
+    }
     this.clearPendingMotor(new Error(reason));
     const pending = this.normalQueue.splice(0);
     for (const task of pending) {
-      task.reject(new Error(reason));
+      if (options?.resolveEmergency && task.emergency) {
+        task.resolve();
+      } else {
+        task.reject(new Error(reason));
+      }
     }
     this.lastMotorSentAt = 0;
   }
@@ -205,18 +220,58 @@ export class CommandQueue {
   }
 
   private async writeWithTimeout(payload: Uint8Array, opts: TransportWriteOptions): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    const stepTimeoutMs = this.computeTimeoutMs
+      ? this.computeTimeoutMs(payload)
+      : this.writeTimeoutMs;
+    const maxTotalMs = Math.max(stepTimeoutMs, stepTimeoutMs * 32);
+    const abortCtrl = new AbortController();
+    if (!opts.emergency) {
+      this.inFlightAbort = abortCtrl;
+    }
+
+    let stepTimer: ReturnType<typeof setTimeout> | null = null;
+    let totalTimer: ReturnType<typeof setTimeout> | null = null;
     try {
-      await Promise.race([
-        this.writer(payload, opts),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new TransportTimeoutError(`BLE 写入超时（>${this.writeTimeoutMs}ms）`));
-          }, this.writeTimeoutMs);
-        }),
-      ]);
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
+        const armStepTimer = () => {
+          if (stepTimer) clearTimeout(stepTimer);
+          stepTimer = setTimeout(() => {
+            abortCtrl.abort();
+            finishReject(new TransportTimeoutError(`BLE 写入超时（>${stepTimeoutMs}ms）`));
+          }, stepTimeoutMs);
+        };
+
+        armStepTimer();
+        totalTimer = setTimeout(() => {
+          abortCtrl.abort();
+          finishReject(new TransportTimeoutError(`BLE 多分片总写入超时（>${maxTotalMs}ms）`));
+        }, maxTotalMs);
+
+        this.writer(payload, {
+          ...opts,
+          signal: abortCtrl.signal,
+          onFragmentSent: () => {
+            if (!settled) armStepTimer();
+          },
+        }).then(finishResolve, finishReject);
+      });
     } finally {
-      if (timer) clearTimeout(timer);
+      if (stepTimer) clearTimeout(stepTimer);
+      if (totalTimer) clearTimeout(totalTimer);
+      if (this.inFlightAbort === abortCtrl) {
+        this.inFlightAbort = null;
+      }
     }
   }
 

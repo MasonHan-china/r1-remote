@@ -32,3 +32,12 @@ export class TeardownFailedError extends Error {
     this.name = 'TeardownFailedError';
   }
 }
+
+export class FragmentTransferError extends Error {
+  readonly partialSent: boolean;
+  constructor(message: string, partialSent: boolean) {
+    super(message);
+    this.name = 'FragmentTransferError';
+    this.partialSent = partialSent;
+  }
+}

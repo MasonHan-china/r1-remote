@@ -1,6 +1,6 @@
 # 系统架构文档（ARCHITECTURE）
 
-> 状态：Active（Slice 001 + Slice 002 + Slice 003）
+> 状态：Active（Slice 001 + Slice 002 + Slice 003 + Slice 004）
 
 ## 1. 总体分层与职责边界
 ```
@@ -37,15 +37,19 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
 - Service UUID: `0000ffff-0000-1000-8000-00805f9b34fb`
 - Write Char (`FF01`): `0000ff01-0000-1000-8000-00805f9b34fb`
 - Notify Char (`FF02`): `0000ff02-0000-1000-8000-00805f9b34fb`
-- 传输层帧头（仅由物理 BLE 持有者封装）：`[0x4D, 0x00, seq & 0xFF, payload.length, ...payload]`
-  - 每次 BLE 物理连接建立时 `seq = 0`；仅在写入成功后递增 `seq = (seq + 1) & 0xFF`。
-- 业务 Payload 规格（TS 唯一真源，`payload[0]` 必为 opcode，`payload.length <= 255`；Mac 桥接白名单仅放行 `0x40`–`0x48` 严格长度校验）：
+- 传输层帧头与标准 ESP32 BluFi 多包分片（仅由物理 BLE 持有者 `NativeBleTransport` / `WebBluetoothTransport` / `bridge/server.py` / `r1.py` 封装）：
+  - 单帧（`payload.length <= maxChunk`）：`[0x4D, 0x00, seq & 0xFF, payload.length, ...payload]`；
+  - 多包分片（`payload.length > maxChunk`，`maxChunk = min(255, max(16, mtu - 7))`，默认 `178` 兼容 macOS MTU 185 与安卓 MTU 247+）：
+    - 非末片（`remaining > maxChunk`）：`[0x4D, 0x10, seq & 0xFF, dataLen, remaining & 0xFF, (remaining >> 8) & 0xFF, ...chunk]`（`chunkLen = maxChunk - 2`）；
+    - 末片（`remaining <= maxChunk`）：`[0x4D, 0x00, seq & 0xFF, remaining, ...tail]`（无 2 字节长度前缀）；
+  - 每次 BLE 物理连接建立时 `seq = 0`；仅在每片写入确认成功后递增 `seq = (seq + 1) & 0xFF`。
+- 业务 Payload 规格（TS 唯一真源，`payload[0]` 必为 opcode；常规指令 `payload.length <= 255`，`0x43` 语音支持分片最高 `MAX_FRAGMENTED_PAYLOAD_BYTES = 1024` 字节；Mac 桥接白名单仅放行 `0x40`–`0x48` 严格长度校验）：
   - `0x40` 复位：`[0x40]`（1B）
   - `0x41` 电机：`[0x41, int8(left), int8(right)]`（3B，范围 `-100..100`）
   - `0x42` 开启原生 AI 对话：`[0x42, roleId]`（2B，`roleId` 范围 `0..255`；Mac 桥接白名单严格校验 2 字节）
   - `0x43` 语音：`[0x43, voiceBytes.length, ...voiceBytes, ...textUtf8Bytes]`
-    - 协议硬上限：`textUtf8Bytes.length <= 255 - 2 - voiceBytes.length`
-    - UI 保守软上限：`textUtf8Bytes.length <= 180`（防范安卓 BLE MTU 247 静默丢包）
+    - 协议分片硬上限：`totalPayload <= 1024` 字节（通过 BluFi `FRAG 0x10` 自动按 MTU 分包写出）
+    - 应用层安全分段上限：`SAFE_TTS_SEGMENT_BYTES = 240` 字节 UTF-8（含最长音色头后 `257B <= 269B` 真机实测包络），单次输入支持最高 `2000` 字（Unicode 码点）按标点自动分段连播
   - `0x44` 清屏：`[0x44]`（1B）
   - `0x45` 单点：`[0x45, x, y, on]`（4B）
   - `0x46` 滚动文字：`[0x46, brightness, ...textUtf8Bytes]`（硬上限 `textUtf8Bytes.length <= 253`）
@@ -80,7 +84,7 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
 5. **原生安卓 APK（Capacitor 8）BLE 状态机、MTU 硬校验与云端签名构建**：
    - **单连接锁 + 双代次 + 句柄保护**：`NativeBleTransport` 以 `connectLock`、`attemptId`、`connGen`/`activeConnGen`/`candidateGen` 严格隔离并发与过期连接；`teardownActiveGatt()` 在底层 `ble.disconnect()` 实际成功前保留句柄与 `seq`，失败抛 `TeardownFailedError` 阻止静默以 `seq=0` 复用未释放 GATT；
    - **免弹窗回连链路**：验证 `FFFF`/`FF01(write)`/`FF02(notify)` 并完成通知订阅后才持久化 `deviceId`；后续连接优先 MAC 直连（5s），失败时清理后启动 `3.5s` 短扫（空 filters 精确匹配原 MAC，`finally` 必 `stopLEScan`）并重连一次；冷启动静默自动回连失败绝不弹选择器，手动断开后本次运行禁止自动回连；
-   - **实测 MTU 硬校验**：连后 `getMtu()` 校验 `payload.length <= Math.min(255, mtu - 7)`，超限抛非致命 `PayloadTooLargeError`（绝不断连）；
+   - **实测 MTU 分片对齐与超限防护**：连后 `getMtu()` 计算 `maxChunk = min(255, max(16, mtu - 7))`，超出单帧时自动经 BluFi `FRAG=0x10` 分片写出且校验每片 `frame.length <= mtu - 3`；超逻辑总上限（`>1024B`）抛非致命 `PayloadTooLargeError`（绝不断连）；
    - **退后台先停后断**：`R1Controller` 以 `stopSessionId` + `motorCommandGen` + `stopInFlight` 串联 `App.pause` 与 `appStateChange(false)`，冻结后续驾驶、不丢失急停、不重复发 `410000`，默认切后台停车后立即释放 BLE；
    - **云端构建与出包校验**：`.github/workflows/build-android-apk.yml` 在 `ubuntu-latest`（Node 22 + Temurin JDK 21）分离 PR Debug 校验与 `main` Release PKCS12 签名构建（`gradle.taskGraph.whenReady` 拦截无签名 Release），并通过 `apksigner verify` 核验证书 SHA-256 与 `apkanalyzer manifest print` 核验成品 APK 权限。
 6. **局域网访问令牌与物理网卡选择**：
@@ -90,3 +94,7 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
    - **单 `AudioContext` + `playToken` + 双级 Gain 隔离**：`web/src/audio/danceMusic.ts`（`DanceMusicPlayer`）全局复用单一 `AudioContext`（仅 `closed` 时重建），在同步点击手势内创建/调用 `resume()`，通过单调递增 `playToken` 杜绝异步 `resume()` 解析后诈尸开播；采用 `idle | preview | program` 互斥状态机与 120ms lookahead 调度（自动夹断大时间跳变），停音时清理定时器并 `stop()` + `disconnect()` 全部活跃音频节点；`masterGain`（启停）与 `duckGain`（`speak` 压低音量至 `0.2`）严格隔离，并持久化 `isDucked` 状态避免异步 `resume()` 解析覆盖已激活 Ducking，`SequenceRunner` 在 `speak` 步骤通过 `try/finally` 必然回调 `onSpeakStateChange(false)`；
    - **全量停机链必停音乐与电机**：退后台/锁屏（`blur`/`pagehide`/`visibilitychange`/`App.pause`/`appStateChange(false)`）、蓝牙断连、本地/远端急停、手动摇杆/方向键接管、切换 Tab、打开设置抽屉、原生 AI 对话与复位/微动/切设备均统一执行全量停机停音；编排器运行状态与 `main.ts` 均采用 per-run 代次隔离（`activeRun` / `seqRunGen` + `musicToken`），防止旧运行迟到 settle 干扰新节目；
    - **复位与原生 AI 电机防暴走**：`R1Controller.resetRobot()` 发送 `0x40` 前必先 `ensureStopped(true)` 清空节流/排队非零电机帧并补发 `(0, 0)`；`unlockAi()`、`openAiChat()` 与前端 `btnAiChat`/`btnAiUnlock` 均在发指令前停机并清零心跳，前端以单调递增 `aiFlowEpoch` 守护 `unlockAi()` 与 `150ms` 延时窗口，若期间发生急停、断连、切后台、打开设置抽屉、复位或手动接管则立即取消后续 `0x42` 下发。
+8. **BluFi 多包分片原子性、防队头阻塞与长文分段调度（Slice 004）**：
+   - **锁内原子分片与半包熔断**：前端 `CommandQueue.inFlight` 与桥接 `R1BridgeCore._ble_lock` 保证同一逻辑指令的全部分片原子连续写出，严禁穿插电机心跳；每片写入独立刷新 `1500ms` 空闲超时（含总耗时上限保护）；若急停、断连、写入超时或写错发生在已发首片之后（`partialSent = true`），立即中止后续分片并断开物理 BLE 重置 `seq = 0`，彻底杜绝 ESP32 BluFi 重组缓冲区半包污染；
+   - **桥接单客户端防队头阻塞**：`BridgeTransport.sendPayload()` 响应 `AbortSignal` 立即解除本地等待；`bridge/server.py` 将 WS 通道拆分为普通指令串行队列（`cmd_queue`）与优先抢占通道（`emergency_stop` / `disconnect_ble` / `(0,0)` 停车），配合 `_preempt_epoch` 确保看门狗、控车端断连、正常停车、急停与 `SIGINT/SIGTERM` 关机均可毫秒级打断正在写入的多分片长语音；
+   - **长文分段与 `epoch` 防幽灵续播**：`web/src/tts/longTts.ts`（`LongTtsPlayer`）按 `。！？；\n` → `，、：` → 空白 → Unicode 码点安全切分至 `<= 240B/段`（绝不截断汉字与 4 字节 emoji），以单调递增 `epoch` + `AbortController` 守护所有异步计时器与回调；再次播报、手动停播、本端/远端急停、编排启停、AI 按钮、切换 Tab/页面隐藏/退后台、打开设置抽屉或断连时立即作废旧任务；`SequenceRunner` 同步支持长台词多段连播并保留 `try/finally` BGM Ducking 恢复。

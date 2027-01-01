@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   asciiToGrid,
+  BLUFI_CTRL_FRAG,
+  BLUFI_CTRL_NONE,
   bytesToHex,
   createEmptyGrid,
   encodeBitmapPayload,
+  encodeBlufiFrames,
   encodeClearScreenPayload,
   encodeMotorPayload,
   encodePixelPayload,
@@ -13,10 +16,56 @@ import {
   estimateSpeakDurationSec,
   gridToBitmap15,
   joystickToMotor,
+  MAX_FRAGMENTED_PAYLOAD_BYTES,
   PRESET_FACES,
   SOFT_TTS_TEXT_BYTES,
   wrapBlufiFrame,
 } from '../src/protocol/blufi';
+
+function reassembleBlufiFrames(frames: Uint8Array[], expectedStartSeq: number): Uint8Array {
+  expect(frames.length).toBeGreaterThan(0);
+  const chunks: Uint8Array[] = [];
+  let expectedTotal: number | null = null;
+  let collected = 0;
+
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    expect(f[0]).toBe(0x4d);
+    expect(f[2]).toBe((expectedStartSeq + i) & 0xff);
+    const dataLen = f[3];
+    expect(f.length).toBe(4 + dataLen);
+    const body = f.subarray(4);
+    const isLast = i === frames.length - 1;
+
+    if (!isLast) {
+      expect(f[1]).toBe(BLUFI_CTRL_FRAG);
+      const remaining = body[0] | (body[1] << 8);
+      if (expectedTotal === null) {
+        expectedTotal = remaining;
+      } else {
+        expect(remaining).toBe(expectedTotal - collected);
+      }
+      const chunk = body.subarray(2);
+      chunks.push(chunk);
+      collected += chunk.length;
+    } else {
+      expect(f[1]).toBe(BLUFI_CTRL_NONE);
+      if (expectedTotal !== null) {
+        expect(body.length).toBe(expectedTotal - collected);
+      }
+      chunks.push(body);
+      collected += body.length;
+    }
+  }
+
+  const merged = new Uint8Array(collected);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.length;
+  }
+  return merged;
+}
 
 describe('BluFi protocol encoder', () => {
   it('wraps scroll text "Hi" into exact verified R1 frame 4d00000446034869', () => {
@@ -65,13 +114,20 @@ describe('BluFi protocol encoder', () => {
     ).toEqual([0x41, 0, 0]);
   });
 
-  it('enforces UTF-8 byte limits including 4-byte emoji, empty text, invalid voice, and NaN brightness fallback', () => {
+  it('enforces UTF-8 byte limits including 4-byte emoji, fragmented 0x43 payloads up to 1024B, invalid voice, and NaN brightness fallback', () => {
     expect(encodeSpeakPayload('🚀'.repeat(45), 'longqiang_v2').length).toBe(2 + 12 + 180);
-    expect(() => encodeSpeakPayload('🚀'.repeat(46), 'longqiang_v2')).toThrow(/180/);
-    expect(() => encodeSpeakPayload('石'.repeat(61), 'longqiang_v2')).toThrow(/180/);
-    expect(encodeSpeakPayload('石'.repeat(80), 'longqiang_v2', { enforceSoftCap: false }).length).toBe(254);
+    // Explicit legacy soft cap still works when requested
     expect(() =>
-      encodeSpeakPayload('石'.repeat(81), 'longqiang_v2', { enforceSoftCap: false })
+      encodeSpeakPayload('🚀'.repeat(46), 'longqiang_v2', { enforceSoftCap: true })
+    ).toThrow(/180/);
+    // Default BluFi fragmented mode allows 255B text (269B payload, hardware-verified) and up to 1024B payload
+    const verified255 = encodeSpeakPayload('石'.repeat(85), 'longqiang_v2');
+    expect(verified255.length).toBe(2 + 12 + 255);
+    expect(encodeSpeakPayload('a'.repeat(MAX_FRAGMENTED_PAYLOAD_BYTES - 14), 'longqiang_v2').length).toBe(
+      MAX_FRAGMENTED_PAYLOAD_BYTES
+    );
+    expect(() =>
+      encodeSpeakPayload('a'.repeat(MAX_FRAGMENTED_PAYLOAD_BYTES - 13), 'longqiang_v2')
     ).toThrow(/超长/);
 
     expect(() => encodeSpeakPayload('   ', 'longqiang_v2')).toThrow();
@@ -83,6 +139,61 @@ describe('BluFi protocol encoder', () => {
     expect(encodeScrollTextPayload('a'.repeat(253), 5).length).toBe(255);
     expect(() => encodeScrollTextPayload('a'.repeat(254), 5)).toThrow(/超长/);
     expect(SOFT_TTS_TEXT_BYTES).toBe(180);
+  });
+
+  it('fragments payloads using standard ESP32 BluFi FRAG 0x10 matching hardware trace byte-for-byte with seq rollover', () => {
+    // 1. Hardware-verified 269B payload at maxChunk=178, startSeq=9 (matches real R1 trace!)
+    const longText =
+      '这是一段超过两百七十个字节的长语音分片测试。' +
+      '如果你能完整听到从头到尾的每一句话，并且最后听到结束两个字，' +
+      '就说明小帮机器人已经完美支持多包分片播报超长文本啦，现在测试结束！';
+    const payload269 = encodeSpeakPayload(longText, 'longqiang_v2');
+    expect(payload269.length).toBe(269);
+
+    const frames = encodeBlufiFrames(payload269, 9, 178);
+    expect(frames.length).toBe(2);
+    // frag#0: ctrl=0x10, seq=9, dataLen=178, LE16(269)=0x0d,0x01, frame_len=182
+    expect(frames[0][0]).toBe(0x4d);
+    expect(frames[0][1]).toBe(0x10);
+    expect(frames[0][2]).toBe(9);
+    expect(frames[0][3]).toBe(178);
+    expect(frames[0][4]).toBe(269 & 0xff);
+    expect(frames[0][5]).toBe((269 >> 8) & 0xff);
+    expect(frames[0].length).toBe(182);
+    // frag#1: ctrl=0x00, seq=10, dataLen=93, frame_len=97
+    expect(frames[1][0]).toBe(0x4d);
+    expect(frames[1][1]).toBe(0x00);
+    expect(frames[1][2]).toBe(10);
+    expect(frames[1][3]).toBe(93);
+    expect(frames[1].length).toBe(97);
+    expect(reassembleBlufiFrames(frames, 9)).toEqual(payload269);
+
+    // 2. Boundary checks: exact maxChunk stays single frame; maxChunk+1 splits into 2
+    const exact178 = new Uint8Array(178).fill(0x55);
+    const fExact = encodeBlufiFrames(exact178, 0, 178);
+    expect(fExact.length).toBe(1);
+    expect(fExact[0][1]).toBe(0x00);
+
+    const over179 = new Uint8Array(179).map((_, i) => i & 0xff);
+    const fOver = encodeBlufiFrames(over179, 255, 178);
+    expect(fOver.length).toBe(2);
+    expect(fOver[0][2]).toBe(255);
+    expect(fOver[1][2]).toBe(0);
+    expect(reassembleBlufiFrames(fOver, 255)).toEqual(over179);
+
+    // 3. Multi-fragment (4+ frames) at low MTU maxChunk=16 with seq rollover 254->255->0->1
+    const payload60 = new Uint8Array(60).map((_, i) => (i * 7) & 0xff);
+    const fLow = encodeBlufiFrames(payload60, 254, 16);
+    expect(fLow.length).toBe(5); // 14+14+14+14+4? wait: 60->rem 60(14)->46(14)->32(14)->18(14)->4(last) = 5 frags
+    for (const fr of fLow) {
+      expect(fr.length).toBeLessThanOrEqual(20); // MTU=23 ATT limit
+    }
+    expect(reassembleBlufiFrames(fLow, 254)).toEqual(payload60);
+
+    // 4. Rejects invalid maxChunk or empty payload
+    expect(() => encodeBlufiFrames(new Uint8Array(0), 0)).toThrow(RangeError);
+    expect(() => encodeBlufiFrames(new Uint8Array([0x40]), 0, 2)).toThrow(RangeError);
+    expect(() => encodeBlufiFrames(new Uint8Array([0x40]), 0, 256)).toThrow(RangeError);
   });
 
   it('encodes clear, reset, pixel, and 15x8 bitmap with flipX/flipY, NaN brightness, and dimension validation', () => {

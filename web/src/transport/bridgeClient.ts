@@ -1,5 +1,5 @@
-import { bytesToHex } from '../protocol/blufi';
-import { TransportTimeoutError } from './errors';
+import { bytesToHex, MAX_FRAGMENTED_PAYLOAD_BYTES } from '../protocol/blufi';
+import { FragmentTransferError, PayloadTooLargeError, TransportTimeoutError } from './errors';
 import type { ConnectOptions, R1Transport, TransportWriteOptions } from './types';
 
 const TOKEN_STORAGE_KEY = 'r1_bridge_token';
@@ -10,6 +10,7 @@ interface PendingAck {
   resolve: () => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  cleanup?: () => void;
 }
 
 export interface WebSocketLike {
@@ -129,11 +130,23 @@ export class BridgeTransport implements R1Transport {
     }
   }
 
-  async sendPayload(payload: Uint8Array, _options?: TransportWriteOptions): Promise<void> {
+  async sendPayload(payload: Uint8Array, options?: TransportWriteOptions): Promise<void> {
     if (!this.isConnected) {
       throw new Error('桥接蓝牙尚未连接');
     }
-    await this.sendRpc({ type: 'payload', hex: bytesToHex(payload) }, PAYLOAD_RPC_TIMEOUT_MS);
+    if (payload.length === 0 || payload.length > MAX_FRAGMENTED_PAYLOAD_BYTES) {
+      throw new PayloadTooLargeError(
+        `单条指令超限：最多允许 ${MAX_FRAGMENTED_PAYLOAD_BYTES} 字节，本次 ${payload.length} 字节`
+      );
+    }
+    if (options?.signal?.aborted) {
+      throw new FragmentTransferError('桥接分片发送已被急停中止', false);
+    }
+    // Scale WS RPC timeout smoothly when Mac bridge sends multi-fragment BluFi frames
+    const estFrags = Math.max(1, Math.ceil(payload.length / 160));
+    const timeoutMs =
+      estFrags > 1 ? Math.min(15000, PAYLOAD_RPC_TIMEOUT_MS + (estFrags - 1) * 1800) : PAYLOAD_RPC_TIMEOUT_MS;
+    await this.sendRpc({ type: 'payload', hex: bytesToHex(payload) }, timeoutMs, options?.signal);
   }
 
   async sendEmergencyStop(): Promise<void> {
@@ -268,6 +281,7 @@ export class BridgeTransport implements R1Transport {
       const pending = this.pendingAcks.get(msg.id);
       if (!pending) return;
       clearTimeout(pending.timer);
+      pending.cleanup?.();
       this.pendingAcks.delete(msg.id);
       if (msg.ok) {
         if (typeof msg.bleConnected === 'boolean') {
@@ -283,17 +297,43 @@ export class BridgeTransport implements R1Transport {
     }
   }
 
-  private sendRpc(body: Record<string, unknown>, timeoutMs: number): Promise<void> {
+  private sendRpc(
+    body: Record<string, unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<void> {
     if (!this.wsOpen || !this.ws) {
       return Promise.reject(new Error('Mac 桥接未连接'));
     }
+    if (signal?.aborted) {
+      return Promise.reject(new FragmentTransferError('桥接分片发送已被急停中止', false));
+    }
     const id = `r${++this.reqCounter}`;
     return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const pending = this.pendingAcks.get(id);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        pending.cleanup?.();
+        this.pendingAcks.delete(id);
+        reject(new FragmentTransferError('桥接分片发送已被急停中止', false));
+      };
+      const cleanup = signal
+        ? () => {
+            signal.removeEventListener('abort', onAbort);
+          }
+        : undefined;
       const timer = setTimeout(() => {
+        const pending = this.pendingAcks.get(id);
+        if (!pending) return;
+        pending.cleanup?.();
         this.pendingAcks.delete(id);
         reject(new TransportTimeoutError(`桥接请求超时（>${timeoutMs}ms）`));
       }, timeoutMs);
-      this.pendingAcks.set(id, { resolve, reject, timer });
+      this.pendingAcks.set(id, { resolve, reject, timer, cleanup });
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       this.ws!.send(JSON.stringify({ ...body, id }));
     });
   }
@@ -301,6 +341,7 @@ export class BridgeTransport implements R1Transport {
   private rejectAllPending(err: Error): void {
     for (const [, p] of this.pendingAcks) {
       clearTimeout(p.timer);
+      p.cleanup?.();
       p.reject(err);
     }
     this.pendingAcks.clear();

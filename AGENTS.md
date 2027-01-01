@@ -16,8 +16,8 @@
    - 急停指令 `(0, 0)` 绕过节流与去重缓存；桥接端收到急停开启 `500ms` 冷却窗（丢弃期间非零电机帧）并向全部在线客户端广播 `emergency_stop`。
 3. **BLE 串行写入队列与超时防死锁**：单次最多 1 个 in-flight write，每次 BLE 写入带 `1500ms` 超时保护；超时或断连立即清队列并转断连态。
 4. **小帮 R1 广播发现规则**：实测本机 R1 广播包 `uuids=[]`，仅广播名称 `小帮R1-...`。Web Bluetooth 必须用 `filters: [{ namePrefix: '小帮R1' }]` + `optionalServices: ['0000ffff-0000-1000-8000-00805f9b34fb']`，并提供「扫描全部设备」兜底；严禁把 `0000ffff` 放进 `filters`。`requestDevice()` 必须在同步点击回调中调用，重连须重建 `service/char/notify`。
-5. **帧长度与 MTU 硬校验**：`payload = [opcode, ...args]` 严格校验 UTF-8 字节数 ≤ 255（`0x43` 文本 ≤ `255 - 2 - voiceLen`，UI 保守软上限 180 字节防安卓 BLE MTU 247 静默丢包；`0x46` 文本 ≤ `253`）；严禁截断半个多字节字符或溢出 `uint8`。
-6. **PWA 与原生/桥接入口隔离**：`detectAppMode()` 必须优先检测 `Capacitor.isNativePlatform()` 进入 `capacitor-ble`；仅在 `web-bluetooth` 纯网页模式注册 SW；原生模式与桥接模式绝不注册 SW。原生模式通过 `BleClient.getMtu()` 对每帧校验 `payload.length <= min(255, mtu - 7)`，超限抛非致命 `PayloadTooLargeError` 不得误断连。
+5. **帧长度、BluFi 多包分片与 MTU 硬校验**：单帧 BluFi `data_len <= 255`；`0x43` 语音载荷支持经标准 ESP32 BluFi 多包分片（`FRAG 0x10`，非末片含 2B LE 剩余长度、末片 `FRAG=0`）突破单帧限制，协议总载荷上限 `1024` 字节，应用层长文本上限 `2000` 字并按标点/Unicode 码点安全切分至 `<= 240B/段`（绝不截断半个多字节字符或 emoji）；`0x46` 滚动文字文本 `<= 253` 字节；同一逻辑指令的全部分片须在串行锁内原子写出不穿插电机心跳，分片中途遇急停/断连/超时/写错须立刻中止剩余分片并断开重置 BLE 杜绝半包污染。
+6. **PWA 与原生/桥接入口隔离**：`detectAppMode()` 必须优先检测 `Capacitor.isNativePlatform()` 进入 `capacitor-ble`；仅在 `web-bluetooth` 纯网页模式注册 SW；原生模式与桥接模式绝不注册 SW。原生模式通过 `BleClient.getMtu()` 计算 `maxChunk = min(255, max(16, mtu - 7))` 对每片校验 `frame.length <= mtu - 3`，超逻辑总上限（`>1024B`）抛非致命 `PayloadTooLargeError` 不得误断连。
 7. **局域网桥接安全与网卡过滤**：启动生成 6 位随机 `token` 拼入终端二维码链接（`?token=xxx`），WS 握手校验 token，不开放 `*` CORS；选局域网 IP 时优先物理私网段，过滤 `198.18.0.0/15`（FlClash TUN）、`127.*`、`169.254.*`。
 8. **安全与发布纪律**：严禁提交密钥/手机号/隐私；未经用户明确授权严禁 `git push` 或线上部署。
 

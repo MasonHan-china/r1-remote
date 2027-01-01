@@ -14,6 +14,7 @@ import {
   type MotorCalibration,
 } from '../protocol/blufi';
 import {
+  FragmentTransferError,
   PayloadTooLargeError,
   TransportTimeoutError,
   UserCancelError,
@@ -50,6 +51,7 @@ export class R1Controller {
   private motorNeedsStop = false;
   private connectEpoch = 0;
   private latestConnectedEpoch = 0;
+  private pendingEmergencyStops = 0;
 
   private stateListeners = new Set<
     (state: ConnectionState, reason?: string, isError?: boolean) => void
@@ -65,6 +67,7 @@ export class R1Controller {
     this.matrixCal = { ...(options.matrixCalibration ?? DEFAULT_MATRIX_CALIBRATION) };
 
     const defaultTimeout = transport.mode === 'bridge' ? 2300 : 1500;
+    const baseTimeout = options.writeTimeoutMs ?? defaultTimeout;
 
     this.queue = new CommandQueue(
       (payload, opts) => {
@@ -75,19 +78,58 @@ export class R1Controller {
       },
       {
         motorIntervalMs: options.motorIntervalMs ?? 90,
-        writeTimeoutMs: options.writeTimeoutMs ?? defaultTimeout,
+        writeTimeoutMs: baseTimeout,
+        computeTimeoutMs:
+          transport.mode === 'bridge'
+            ? (payload) => {
+                const estFrags = Math.max(1, Math.ceil(payload.length / 160));
+                return estFrags > 1
+                  ? Math.min(16000, baseTimeout + (estFrags - 1) * 1800)
+                  : baseTimeout;
+              }
+            : undefined,
         onWriteError: (err) => {
           this.log(`写入异常: ${err.message}`);
           // MTU/payload-size error is NON-fatal: never tear down healthy BLE connection
           if (err instanceof PayloadTooLargeError) {
             return;
           }
+          // Clean pre-fragment abort (0 frames sent on wire): link stays healthy
+          if (err instanceof FragmentTransferError && !err.partialSent) {
+            return;
+          }
           const isTimeout = err instanceof TransportTimeoutError;
-          if (isTimeout || !this.transport.isConnected) {
+          const isPartialFragFault = err instanceof FragmentTransferError && err.partialSent;
+          if (isTimeout || isPartialFragFault || !this.transport.isConnected) {
             if (this.handlingWriteDisconnect || this.disconnectingPromise) return;
+            const isEstopPartialReset =
+              isPartialFragFault &&
+              this.pendingEmergencyStops > 0 &&
+              this.transport.mode !== 'bridge';
             this.cancelPulse();
             this.stopHeartbeat();
             this.currentMotor = { left: 0, right: 0 };
+            if (isEstopPartialReset) {
+              const estopReason = '急停已中止分片并安全释放蓝牙';
+              this.queue.reset(estopReason, { resolveEmergency: true });
+              this.handlingWriteDisconnect = true;
+              this.stopSessionId++;
+              this.stopInFlight = null;
+              this.motorNeedsStop = false;
+              this.connectEpoch++;
+              this.setState('disconnected', estopReason, false);
+              const teardown = this.transport
+                .disconnect()
+                .catch(() => {})
+                .finally(() => {
+                  this.handlingWriteDisconnect = false;
+                  if (this.disconnectingPromise === teardown) {
+                    this.disconnectingPromise = null;
+                  }
+                });
+              this.disconnectingPromise = teardown;
+              return;
+            }
             this.queue.reset('蓝牙写入超时或已断连');
 
             if (this.transport.mode !== 'bridge') {
@@ -425,6 +467,7 @@ export class R1Controller {
       resolveTracked = res;
     });
     this.stopInFlight = tracked;
+    this.pendingEmergencyStops++;
     try {
       await this.queue.emergencyStop(encodeStopPayload());
       if (this.stopSessionId === mySession && this.motorCommandGen === myMotorGen) {
@@ -432,6 +475,7 @@ export class R1Controller {
       }
       return true;
     } finally {
+      this.pendingEmergencyStops = Math.max(0, this.pendingEmergencyStops - 1);
       resolveTracked();
       if (this.stopInFlight === tracked) {
         this.stopInFlight = null;
@@ -483,7 +527,9 @@ export class R1Controller {
   async speak(text: string, voice = 'longqiang_v2'): Promise<void> {
     if (this.disconnectingPromise) throw new Error('正在断开蓝牙，请稍后重试');
     const payload = encodeSpeakPayload(text, voice);
-    this.log(`语音(${voice}): ${text.trim()}`);
+    const trimmed = text.trim();
+    const preview = trimmed.length > 24 ? `${trimmed.slice(0, 24)}…` : trimmed;
+    this.log(`语音(${voice}, ${payload.length}B): ${preview}`);
     await this.queue.enqueue(payload, true);
   }
 

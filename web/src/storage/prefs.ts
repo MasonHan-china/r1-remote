@@ -5,15 +5,16 @@ import {
   DEFAULT_MOTOR_CALIBRATION,
   MATRIX_COLS,
   MATRIX_ROWS,
+  MAX_LONG_TTS_CHARS,
   MAX_PAYLOAD_BYTES,
   PRESET_FACES,
-  SOFT_TTS_TEXT_BYTES,
   utf8ByteLength,
   VOICES,
   type MatrixCalibration,
   type MotorCalibration,
 } from '../protocol/blufi';
 import { BUILTIN_PROGRAMS, type MoveDirection, type SequenceStep } from '../sequencer/runner';
+import { countCodePoints } from '../tts/longTts';
 
 const KEYS = {
   MOTOR_CAL: 'r1_motor_cal_v1',
@@ -152,9 +153,7 @@ export function sanitizeStep(item: unknown, fallbackId?: string): SequenceStep |
     const text = s.text.trim();
     const voice = s.voice.trim();
     if (!text || !VALID_VOICES.has(voice)) return null;
-    const textBytes = utf8ByteLength(text);
-    const voiceBytes = utf8ByteLength(voice);
-    if (textBytes > SOFT_TTS_TEXT_BYTES || 2 + voiceBytes + textBytes > MAX_PAYLOAD_BYTES) {
+    if (countCodePoints(text) > MAX_LONG_TTS_CHARS) {
       return null;
     }
     return {
@@ -162,7 +161,7 @@ export function sanitizeStep(item: unknown, fallbackId?: string): SequenceStep |
       type: 'speak',
       text,
       voice,
-      waitSec: clampNum(s.waitSec, 0.5, 30, 1),
+      waitSec: clampNum(s.waitSec, 0.5, 600, 1),
     };
   }
 

@@ -31,6 +31,13 @@ from urllib.parse import urlparse
 
 from aiohttp import WSMsgType, web
 
+from bridge.blufi import (
+    DEFAULT_BLUFI_MAX_CHUNK,
+    MAX_FRAGMENTED_PAYLOAD_BYTES,
+    encode_blufi_frames,
+    max_chunk_for_mtu,
+    wrap_blufi_frame,
+)
 from bridge.net import pick_lan_ip
 
 UUID_SERVICE = "0000ffff-0000-1000-8000-00805f9b34fb"
@@ -44,9 +51,12 @@ STOP_PAYLOAD = bytes([0x41, 0x00, 0x00])
 MOTOR_WATCHDOG_SEC = 0.6
 ESTOP_COOLDOWN_SEC = 0.5
 BLE_WRITE_TIMEOUT_SEC = 1.5
+MAX_FRAGMENT_TOTAL_SEC = 12.0
 IDLE_DISCONNECT_SEC = 60.0
 MAX_WS_CLIENTS = 8
 MAX_WS_MSG_BYTES = 4096
+MAX_WS_PENDING_COMMANDS = 16
+MAX_WS_PRIORITY_TASKS = 8
 AUTH_FAIL_WINDOW_SEC = 60.0
 AUTH_FAIL_LIMIT = 10
 
@@ -58,12 +68,27 @@ def _to_signed_int8(b: int) -> int:
 def validate_payload(payload: bytes) -> None:
     """Validate allowed opcodes, fixed lengths, and safety bounds without duplicating encoding."""
     n = len(payload)
-    if not (1 <= n <= 255):
-        raise ValueError(f"Payload 长度必须在 1..255 字节之间（当前 {n}）")
+    if n < 1:
+        raise ValueError("Payload 长度必须大于 0")
 
     op = payload[0]
     if op not in ALLOWED_OPCODES:
         raise ValueError(f"不允许的指令操作码: 0x{op:02x}")
+
+    if op == 0x43:
+        if n > MAX_FRAGMENTED_PAYLOAD_BYTES:
+            raise ValueError(
+                f"语音指令 0x43 长度超出上限 {MAX_FRAGMENTED_PAYLOAD_BYTES} 字节（当前 {n}）"
+            )
+        if n < 4:
+            raise ValueError("语音指令 0x43 长度不足")
+        voice_len = payload[1]
+        if not (1 <= voice_len <= 64) or n <= 2 + voice_len:
+            raise ValueError("语音指令音色长度或文本字段无效")
+        return
+
+    if n > 255:
+        raise ValueError(f"指令 0x{op:02x} 长度必须在 1..255 字节之间（当前 {n}）")
 
     if op in (0x40, 0x44, 0x48):
         if n != 1:
@@ -78,12 +103,6 @@ def validate_payload(payload: bytes) -> None:
     elif op == 0x42:
         if n != 2:
             raise ValueError("AI 对话指令 0x42 必须为 2 字节（含角色号）")
-    elif op == 0x43:
-        if n < 4:
-            raise ValueError("语音指令 0x43 长度不足")
-        voice_len = payload[1]
-        if not (1 <= voice_len <= 64) or n <= 2 + voice_len:
-            raise ValueError("语音指令音色长度或文本字段无效")
     elif op == 0x45:
         if n != 4:
             raise ValueError("单点指令 0x45 必须为 4 字节")
@@ -100,12 +119,6 @@ def validate_payload(payload: bytes) -> None:
             raise ValueError("点阵图案指令 0x47 必须为 17 字节")
         if not (1 <= payload[1] <= 15):
             raise ValueError("点阵亮度须在 1..15 之间")
-
-
-def wrap_blufi_frame(payload: bytes, seq: int, frame_ctrl: int = 0x00) -> bytes:
-    if not (1 <= len(payload) <= 255):
-        raise ValueError(f"Payload length must be 1..255, got {len(payload)}")
-    return bytes([0x4D, frame_ctrl & 0xFF, seq & 0xFF, len(payload)]) + payload
 
 
 def generate_access_token(length: int = 6) -> str:
@@ -160,6 +173,14 @@ class BleakR1Adapter:
     def device_name(self) -> str | None:
         return self._device_name
 
+    @property
+    def mtu_size(self) -> int | None:
+        if self._client and self._client.is_connected:
+            val = getattr(self._client, "mtu_size", None)
+            if isinstance(val, int) and val >= 23:
+                return val
+        return None
+
     async def connect(
         self,
         on_notify: Callable[[bytes], None],
@@ -202,7 +223,7 @@ class BleakR1Adapter:
             await client.start_notify(
                 UUID_NOTIFY, lambda _sender, data: on_notify(bytes(data))
             )
-        except Exception:
+        except BaseException:
             try:
                 await client.disconnect()
             except Exception:
@@ -243,6 +264,7 @@ class R1BridgeCore:
         watchdog_sec: float = MOTOR_WATCHDOG_SEC,
         estop_cooldown_sec: float = ESTOP_COOLDOWN_SEC,
         write_timeout_sec: float = BLE_WRITE_TIMEOUT_SEC,
+        max_fragment_total_sec: float = MAX_FRAGMENT_TOTAL_SEC,
         idle_disconnect_sec: float = IDLE_DISCONNECT_SEC,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -250,6 +272,7 @@ class R1BridgeCore:
         self.watchdog_sec = watchdog_sec
         self.estop_cooldown_sec = estop_cooldown_sec
         self.write_timeout_sec = write_timeout_sec
+        self.max_fragment_total_sec = max_fragment_total_sec
         self.idle_disconnect_sec = idle_disconnect_sec
         self.clock = clock
 
@@ -257,6 +280,7 @@ class R1BridgeCore:
         self.active_driver_id: str | None = None
         self.estop_until = 0.0
         self._estop_epoch = 0
+        self._preempt_epoch = 0
 
         self._ble_lock = asyncio.Lock()
         self._clients: dict[str, Callable[[dict], Awaitable[None]]] = {}
@@ -288,8 +312,20 @@ class R1BridgeCore:
         self._clients[client_id] = sender
         self._cancel_idle_disconnect()
 
+    def begin_preempt(self) -> None:
+        """Synchronously signal any in-flight multi-fragment write to abort remaining fragments."""
+        self._preempt_epoch += 1
+
+    def begin_emergency_preempt(self) -> None:
+        """Synchronously advance estop + preempt epochs and cooldown before acquiring _ble_lock."""
+        self._estop_epoch += 1
+        self._preempt_epoch += 1
+        self.estop_until = self.clock() + self.estop_cooldown_sec
+
     async def unregister_client(self, client_id: str) -> None:
         self._clients.pop(client_id, None)
+        if self.active_driver_id == client_id:
+            self._preempt_epoch += 1
         async with self._ble_lock:
             # Only stop robot if the ACTIVE driver disconnected (observer leaving never interrupts)
             if self.active_driver_id == client_id:
@@ -316,6 +352,7 @@ class R1BridgeCore:
         return name
 
     async def disconnect_ble(self, reason: str = "已断开释放蓝牙") -> None:
+        self._preempt_epoch += 1
         async with self._ble_lock:
             self._cancel_watchdog()
             self._cancel_idle_disconnect()
@@ -333,13 +370,19 @@ class R1BridgeCore:
         validate_payload(payload)
         is_motor = payload[0] == 0x41
         is_nonzero_motor = is_motor and (payload[1] != 0 or payload[2] != 0)
+        is_normal_stop = is_motor and not is_nonzero_motor
         is_control_interrupt = payload[0] in (0x40, 0x42, 0x48)
 
         # Double-check cooldown BEFORE acquiring lock so a frame submitted during cooldown
         # cannot wait out the lock and execute after estop_until expires.
         if is_nonzero_motor and self.clock() < self.estop_until:
             return
+        if (is_normal_stop and self.active_driver_id == client_id) or (
+            is_control_interrupt and self.active_driver_id is not None
+        ):
+            self._preempt_epoch += 1
         req_epoch = self._estop_epoch
+        req_preempt = self._preempt_epoch
         broadcast_estop_source: str | None = None
 
         try:
@@ -354,6 +397,7 @@ class R1BridgeCore:
                 # atomically stop motors, invalidate stale motor heartbeats, and broadcast estop first.
                 if is_control_interrupt and self.active_driver_id is not None:
                     self._estop_epoch += 1
+                    self._preempt_epoch += 1
                     self.estop_until = self.clock() + self.estop_cooldown_sec
                     self.active_driver_id = None
                     broadcast_estop_source = f"{client_id}_control"
@@ -364,7 +408,15 @@ class R1BridgeCore:
                     self.estop_until = self.clock() + self.estop_cooldown_sec
 
                 try:
-                    await self._write_payload_unlocked(payload)
+                    abort_fn = (
+                        (
+                            lambda: req_epoch != self._estop_epoch
+                            or req_preempt != self._preempt_epoch
+                        )
+                        if broadcast_estop_source is None and not is_motor
+                        else None
+                    )
+                    await self._write_payload_unlocked(payload, abort_check=abort_fn)
                 finally:
                     # If this control command interrupted an active driver and the control write itself
                     # outlasted cooldown, re-advance epoch & refresh cooldown BEFORE releasing lock!
@@ -387,8 +439,8 @@ class R1BridgeCore:
 
     async def emergency_stop(self, source: str) -> None:
         # Advance epoch & cooldown BEFORE acquiring lock so queued motor frames are rejected
-        self._estop_epoch += 1
-        self.estop_until = self.clock() + self.estop_cooldown_sec
+        # and any in-flight multi-fragment write aborts immediately
+        self.begin_emergency_preempt()
         try:
             async with self._ble_lock:
                 self.active_driver_id = None
@@ -453,30 +505,92 @@ class R1BridgeCore:
         for cid in dead:
             self._clients.pop(cid, None)
 
-    async def _write_payload_unlocked(self, payload: bytes) -> None:
+    def _max_chunk(self) -> int:
+        return max_chunk_for_mtu(getattr(self.ble, "mtu_size", None))
+
+    async def _teardown_on_ble_fault_unlocked(self, reason: str) -> None:
+        self._cancel_watchdog()
+        self.active_driver_id = None
+        self.seq = 0
+        try:
+            await self.ble.disconnect()
+        except Exception:
+            pass
+        if self._loop and self._loop.is_running():
+            asyncio.create_task(self.broadcast(self.status_dict(reason)))
+
+    async def _write_payload_unlocked(
+        self,
+        payload: bytes,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> None:
         if not self.ble.is_connected:
             raise RuntimeError("小帮 R1 尚未连接")
-        frame = wrap_blufi_frame(payload, self.seq)
-        try:
-            await asyncio.wait_for(
-                self.ble.write_frame(frame), timeout=self.write_timeout_sec
-            )
-        except asyncio.TimeoutError:
-            # Tear down stale BLE handle so single-connection peripheral is released
-            self._cancel_watchdog()
-            self.active_driver_id = None
-            self.seq = 0
+
+        frames = encode_blufi_frames(payload, self.seq, max_chunk=self._max_chunk())
+        is_multi = len(frames) > 1
+        started = self.clock() if is_multi else 0.0
+        for idx, frame in enumerate(frames):
+            if not self.ble.is_connected:
+                if idx > 0:
+                    self._cancel_watchdog()
+                    self.active_driver_id = None
+                    self.seq = 0
+                raise RuntimeError("小帮 R1 尚未连接")
+
+            if is_multi and abort_check is not None and abort_check():
+                if idx > 0:
+                    await self._teardown_on_ble_fault_unlocked(
+                        "分片发送中途被安全指令中止，已安全重置蓝牙连接"
+                    )
+                raise RuntimeError("分片发送已被安全指令中止")
+
+            step_timeout = self.write_timeout_sec
+            if is_multi:
+                remaining = self.max_fragment_total_sec - (self.clock() - started)
+                if remaining <= 0:
+                    await self._teardown_on_ble_fault_unlocked(
+                        "多分片写入总耗时超时，已安全断开蓝牙"
+                    )
+                    raise TimeoutError("多分片写入总耗时超时，已安全断开蓝牙")
+                step_timeout = min(step_timeout, remaining)
+
             try:
-                await self.ble.disconnect()
-            except Exception:
-                pass
-            if self._loop and self._loop.is_running():
-                asyncio.create_task(
-                    self.broadcast(self.status_dict("蓝牙写入超时，已断开连接"))
+                await asyncio.wait_for(
+                    self.ble.write_frame(frame), timeout=step_timeout
                 )
-            raise TimeoutError("蓝牙写入超时，已断开连接") from None
-        # Increment seq ONLY after write succeeds
-        self.seq = (self.seq + 1) & 0xFF
+            except asyncio.CancelledError:
+                # Must shield cleanup because CancelledError inherits from BaseException (not Exception)
+                if is_multi or idx > 0:
+                    self._cancel_watchdog()
+                    self.active_driver_id = None
+                    self.seq = 0
+                    try:
+                        await asyncio.shield(
+                            self._teardown_on_ble_fault_unlocked(
+                                "分片发送因连接取消中止，已安全重置蓝牙连接"
+                            )
+                        )
+                    except BaseException:
+                        pass
+                raise
+            except asyncio.TimeoutError:
+                reason = (
+                    "多分片写入总耗时超时，已安全断开蓝牙"
+                    if is_multi and (self.clock() - started) >= self.max_fragment_total_sec
+                    else "蓝牙写入超时，已断开连接"
+                )
+                await self._teardown_on_ble_fault_unlocked(reason)
+                raise TimeoutError(reason) from None
+            except Exception:
+                if idx > 0:
+                    await self._teardown_on_ble_fault_unlocked(
+                        "分片中途写入失败，已安全重置蓝牙连接"
+                    )
+                raise
+
+            # Increment seq ONLY after each fragment write succeeds
+            self.seq = (self.seq + 1) & 0xFF
 
     def _handle_ble_notify(self, data: bytes) -> None:
         if self._loop and self._loop.is_running():
@@ -521,6 +635,8 @@ class R1BridgeCore:
     async def _watchdog_fire(self) -> None:
         try:
             await asyncio.sleep(self.watchdog_sec)
+            # Preempt any in-flight multi-fragment write BEFORE acquiring _ble_lock
+            self._preempt_epoch += 1
             async with self._ble_lock:
                 self.active_driver_id = None
                 await self._safe_stop_unlocked(
@@ -609,6 +725,7 @@ def create_app(
     app[CORE_KEY] = core
     app[TOKEN_KEY] = token
     auth_failures: dict[str, deque[float]] = {}
+    ws_cleanup_tasks: set[asyncio.Task] = set()
 
     def _record_and_check_auth_limit(ip: str) -> bool:
         now = time.monotonic()
@@ -643,12 +760,150 @@ def create_app(
         await ws.prepare(request)
         client_id = secrets.token_hex(4)
 
+        send_lock = asyncio.Lock()
+
         async def _send(msg: dict) -> None:
-            if not ws.closed:
-                await ws.send_json(msg)
+            async with send_lock:
+                if not ws.closed:
+                    await ws.send_json(msg)
 
         core.register_client(client_id, _send)
         await _send(core.status_dict(client_id=client_id))
+
+        cmd_queue: asyncio.Queue[tuple[object, str, bytes | None]] = asyncio.Queue(
+            maxsize=MAX_WS_PENDING_COMMANDS
+        )
+        priority_tasks: set[asyncio.Task] = set()
+
+        async def _drain_cmd_queue(cancel_reason: str) -> None:
+            while True:
+                try:
+                    q_req_id, _q_type, _q_raw = cmd_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                cmd_queue.task_done()
+                await _send(
+                    {
+                        "type": "ack",
+                        "id": q_req_id,
+                        "ok": False,
+                        "error": cancel_reason,
+                    }
+                )
+
+        async def _drop_queued_nonzero_motors() -> None:
+            kept: list[tuple[object, str, bytes | None]] = []
+            dropped_ids: list[object] = []
+            while True:
+                try:
+                    item = cmd_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                cmd_queue.task_done()
+                q_req_id, q_type, q_raw = item
+                is_nonzero_m = (
+                    q_type == "payload"
+                    and q_raw is not None
+                    and len(q_raw) == 3
+                    and q_raw[0] == 0x41
+                    and (q_raw[1] != 0 or q_raw[2] != 0)
+                )
+                if is_nonzero_m:
+                    dropped_ids.append(q_req_id)
+                else:
+                    kept.append(item)
+            for item in kept:
+                cmd_queue.put_nowait(item)
+            for q_req_id in dropped_ids:
+                await _send({"type": "ack", "id": q_req_id, "ok": True})
+
+        async def _run_guarded(req_id: object, coro: Awaitable[dict]) -> None:
+            try:
+                ack_msg = await coro
+                await _send(ack_msg)
+            except (ValueError, RuntimeError, TimeoutError, asyncio.TimeoutError) as exc:
+                await _send(
+                    {
+                        "type": "ack",
+                        "id": req_id,
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await _send(
+                    {
+                        "type": "ack",
+                        "id": req_id,
+                        "ok": False,
+                        "error": "桥接服务内部错误",
+                    }
+                )
+
+        def _spawn_priority(req_id: object, coro: Awaitable[dict]) -> None:
+            t = asyncio.create_task(_run_guarded(req_id, coro))
+            priority_tasks.add(t)
+            t.add_done_callback(priority_tasks.discard)
+
+        async def _exec_connect(req_id: object) -> dict:
+            name = await core.connect_ble()
+            return {
+                "type": "ack",
+                "id": req_id,
+                "ok": True,
+                "bleConnected": True,
+                "deviceName": name,
+            }
+
+        async def _exec_disconnect(req_id: object) -> dict:
+            await core.disconnect_ble()
+            return {
+                "type": "ack",
+                "id": req_id,
+                "ok": True,
+                "bleConnected": False,
+                "deviceName": None,
+            }
+
+        async def _exec_payload(req_id: object, raw: bytes) -> dict:
+            await core.send_payload(client_id, raw)
+            return {"type": "ack", "id": req_id, "ok": True}
+
+        async def _exec_estop(req_id: object) -> dict:
+            await core.emergency_stop(client_id)
+            return {
+                "type": "ack",
+                "id": req_id,
+                "ok": True,
+                "bleConnected": core.ble.is_connected,
+            }
+
+        async def _cmd_worker() -> None:
+            try:
+                while True:
+                    req_id, mtype, raw = await cmd_queue.get()
+                    try:
+                        if mtype == "connect_ble":
+                            await _run_guarded(req_id, _exec_connect(req_id))
+                        elif mtype == "payload" and raw is not None:
+                            await _run_guarded(req_id, _exec_payload(req_id, raw))
+                    finally:
+                        cmd_queue.task_done()
+            except asyncio.CancelledError:
+                pass
+
+        worker_task = asyncio.create_task(_cmd_worker())
+
+        async def _cleanup_connection() -> None:
+            if core.active_driver_id == client_id:
+                core.begin_preempt()
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+            await core.unregister_client(client_id)
+            if priority_tasks:
+                await asyncio.gather(*list(priority_tasks), return_exceptions=True)
 
         try:
             async for msg in ws:
@@ -663,75 +918,122 @@ def create_app(
 
                 req_id = data.get("id")
                 mtype = data.get("type")
-                try:
-                    if mtype == "connect_ble":
-                        name = await core.connect_ble()
-                        await _send(
-                            {
-                                "type": "ack",
-                                "id": req_id,
-                                "ok": True,
-                                "bleConnected": True,
-                                "deviceName": name,
-                            }
-                        )
-                    elif mtype == "disconnect_ble":
-                        await core.disconnect_ble()
-                        await _send(
-                            {
-                                "type": "ack",
-                                "id": req_id,
-                                "ok": True,
-                                "bleConnected": False,
-                                "deviceName": None,
-                            }
-                        )
-                    elif mtype == "payload":
-                        hex_str = data.get("hex")
-                        if not isinstance(hex_str, str) or not hex_str:
-                            raise ValueError("缺少有效的 hex 载荷")
-                        raw = bytes.fromhex(hex_str)
-                        await core.send_payload(client_id, raw)
-                        await _send({"type": "ack", "id": req_id, "ok": True})
-                    elif mtype == "emergency_stop":
-                        await core.emergency_stop(client_id)
-                        await _send(
-                            {
-                                "type": "ack",
-                                "id": req_id,
-                                "ok": True,
-                                "bleConnected": core.ble.is_connected,
-                            }
-                        )
-                    else:
+                if mtype == "emergency_stop":
+                    # Never blocked by in-flight multi-fragment send_payload on this same WS
+                    core.begin_emergency_preempt()
+                    await _drain_cmd_queue("已被急停取消")
+                    if len(priority_tasks) >= MAX_WS_PRIORITY_TASKS * 2:
                         await _send(
                             {
                                 "type": "ack",
                                 "id": req_id,
                                 "ok": False,
-                                "error": f"未知指令类型: {mtype}",
+                                "error": "急停请求过于频繁，请稍候",
                             }
                         )
-                except (ValueError, RuntimeError, TimeoutError, asyncio.TimeoutError) as exc:
-                    await _send(
-                        {
-                            "type": "ack",
-                            "id": req_id,
-                            "ok": False,
-                            "error": str(exc),
-                        }
+                    else:
+                        _spawn_priority(req_id, _exec_estop(req_id))
+                elif mtype == "disconnect_ble":
+                    core.begin_preempt()
+                    await _drain_cmd_queue("已断开释放蓝牙")
+                    if len(priority_tasks) >= MAX_WS_PRIORITY_TASKS:
+                        await _send(
+                            {
+                                "type": "ack",
+                                "id": req_id,
+                                "ok": False,
+                                "error": "优先指令队列繁忙，请稍后再试",
+                            }
+                        )
+                    else:
+                        _spawn_priority(req_id, _exec_disconnect(req_id))
+                elif mtype == "connect_ble":
+                    try:
+                        cmd_queue.put_nowait((req_id, "connect_ble", None))
+                    except asyncio.QueueFull:
+                        await _send(
+                            {
+                                "type": "ack",
+                                "id": req_id,
+                                "ok": False,
+                                "error": "指令队列繁忙，请稍后再试",
+                            }
+                        )
+                elif mtype == "payload":
+                    hex_str = data.get("hex")
+                    if not isinstance(hex_str, str) or not hex_str:
+                        await _send(
+                            {
+                                "type": "ack",
+                                "id": req_id,
+                                "ok": False,
+                                "error": "缺少有效的 hex 载荷",
+                            }
+                        )
+                        continue
+                    try:
+                        raw = bytes.fromhex(hex_str)
+                    except ValueError as exc:
+                        await _send(
+                            {
+                                "type": "ack",
+                                "id": req_id,
+                                "ok": False,
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    is_normal_stop = (
+                        len(raw) == 3
+                        and raw[0] == 0x41
+                        and raw[1] == 0
+                        and raw[2] == 0
                     )
-                except Exception:
+                    if is_normal_stop:
+                        # Remove any older queued non-zero motor frames so they can never run AFTER this stop!
+                        await _drop_queued_nonzero_motors()
+                        # Only preempt in-flight multi-fragment writes when THIS client is actively driving
+                        if core.active_driver_id == client_id:
+                            core.begin_preempt()
+                        if len(priority_tasks) < MAX_WS_PRIORITY_TASKS:
+                            _spawn_priority(req_id, _exec_payload(req_id, raw))
+                        else:
+                            await _send(
+                                {
+                                    "type": "ack",
+                                    "id": req_id,
+                                    "ok": False,
+                                    "error": "优先指令队列繁忙，请稍后再试",
+                                }
+                            )
+                    else:
+                        try:
+                            cmd_queue.put_nowait((req_id, "payload", raw))
+                        except asyncio.QueueFull:
+                            await _send(
+                                {
+                                    "type": "ack",
+                                    "id": req_id,
+                                    "ok": False,
+                                    "error": "指令队列繁忙，请稍后再试",
+                                }
+                            )
+                else:
                     await _send(
                         {
                             "type": "ack",
                             "id": req_id,
                             "ok": False,
-                            "error": "桥接服务内部错误",
+                            "error": f"未知指令类型: {mtype}",
                         }
                     )
         finally:
-            await core.unregister_client(client_id)
+            # Always run full cleanup in a shielded background task so aiohttp task cancellation
+            # on abrupt disconnect can NEVER skip worker teardown or core.unregister_client().
+            cleanup_task = asyncio.create_task(_cleanup_connection())
+            ws_cleanup_tasks.add(cleanup_task)
+            cleanup_task.add_done_callback(ws_cleanup_tasks.discard)
+            await asyncio.shield(cleanup_task)
 
         return ws
 

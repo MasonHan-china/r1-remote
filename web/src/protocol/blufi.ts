@@ -4,8 +4,15 @@ export const UUID_NOTIFY = '0000ff02-0000-1000-8000-00805f9b34fb';
 export const DEFAULT_NAME_PREFIX = '小帮R1';
 
 export const BLUFI_CUSTOM_DATA_TYPE = 0x4d;
+export const BLUFI_CTRL_NONE = 0x00;
+export const BLUFI_CTRL_FRAG = 0x10;
 export const MAX_PAYLOAD_BYTES = 255;
+export const MAX_BLUFI_FRAME_DATA_BYTES = 255;
+export const DEFAULT_BLUFI_MAX_CHUNK = 178;
+export const MAX_FRAGMENTED_PAYLOAD_BYTES = 1024;
 export const SOFT_TTS_TEXT_BYTES = 180;
+export const SAFE_TTS_SEGMENT_BYTES = 240;
+export const MAX_LONG_TTS_CHARS = 2000;
 export const MATRIX_COLS = 15;
 export const MATRIX_ROWS = 8;
 
@@ -238,10 +245,12 @@ export function hexToBytes(hex: string): Uint8Array {
 export function wrapBlufiFrame(
   payload: Uint8Array,
   seq: number,
-  frameCtrl = 0x00
+  frameCtrl = BLUFI_CTRL_NONE
 ): Uint8Array<ArrayBuffer> {
-  if (payload.length === 0 || payload.length > MAX_PAYLOAD_BYTES) {
-    throw new RangeError(`BluFi payload length must be 1..${MAX_PAYLOAD_BYTES}, got ${payload.length}`);
+  if (payload.length === 0 || payload.length > MAX_BLUFI_FRAME_DATA_BYTES) {
+    throw new RangeError(
+      `BluFi payload length must be 1..${MAX_BLUFI_FRAME_DATA_BYTES}, got ${payload.length}`
+    );
   }
   const frame = new Uint8Array(4 + payload.length);
   frame[0] = BLUFI_CUSTOM_DATA_TYPE;
@@ -250,6 +259,55 @@ export function wrapBlufiFrame(
   frame[3] = payload.length & 0xff;
   frame.set(payload, 4);
   return frame;
+}
+
+/**
+ * Standard ESP32 BluFi multi-packet fragmentation encoder:
+ * - Single frame when payload.length <= maxChunk (ctrl = 0x00, no length prefix).
+ * - Non-last fragments: ctrl = 0x10, 2-byte LE total remaining length prefix + chunk.
+ * - Last fragment: ctrl = 0x00, no length prefix.
+ * - seq increments strictly mod 256 per fragment.
+ */
+export function encodeBlufiFrames(
+  payload: Uint8Array,
+  startSeq: number,
+  maxChunk = DEFAULT_BLUFI_MAX_CHUNK
+): Uint8Array<ArrayBuffer>[] {
+  const total = payload.length;
+  if (total === 0 || total > 65535) {
+    throw new RangeError(`BluFi payload length must be 1..65535, got ${total}`);
+  }
+  if (!Number.isInteger(maxChunk) || maxChunk < 3 || maxChunk > MAX_BLUFI_FRAME_DATA_BYTES) {
+    throw new RangeError(
+      `BluFi maxChunk must be an integer in 3..${MAX_BLUFI_FRAME_DATA_BYTES}, got ${maxChunk}`
+    );
+  }
+
+  let seq = startSeq & 0xff;
+  if (total <= maxChunk) {
+    return [wrapBlufiFrame(payload, seq, BLUFI_CTRL_NONE)];
+  }
+
+  const frames: Uint8Array<ArrayBuffer>[] = [];
+  let offset = 0;
+  while (offset < total) {
+    const remaining = total - offset;
+    if (remaining > maxChunk) {
+      const chunkLen = maxChunk - 2;
+      const fragData = new Uint8Array(2 + chunkLen);
+      fragData[0] = remaining & 0xff;
+      fragData[1] = (remaining >> 8) & 0xff;
+      fragData.set(payload.subarray(offset, offset + chunkLen), 2);
+      frames.push(wrapBlufiFrame(fragData, seq, BLUFI_CTRL_FRAG));
+      offset += chunkLen;
+    } else {
+      const fragData = payload.subarray(offset);
+      frames.push(wrapBlufiFrame(fragData, seq, BLUFI_CTRL_NONE));
+      offset = total;
+    }
+    seq = (seq + 1) & 0xff;
+  }
+  return frames;
 }
 
 function clampSpeed(v: number): number {
@@ -302,7 +360,7 @@ export function encodeStopPayload(): Uint8Array {
 export function encodeSpeakPayload(
   text: string,
   voice = 'longqiang_v2',
-  opts: { enforceSoftCap?: boolean } = {}
+  opts: { enforceSoftCap?: boolean; maxTextBytes?: number; maxPayloadBytes?: number } = {}
 ): Uint8Array {
   const trimmed = text.trim();
   if (!trimmed) {
@@ -313,13 +371,20 @@ export function encodeSpeakPayload(
     throw new Error('音色名无效');
   }
   const textBytes = utf8Bytes(trimmed);
-  const enforceSoftCap = opts.enforceSoftCap ?? true;
-  if (enforceSoftCap && textBytes.length > SOFT_TTS_TEXT_BYTES) {
-    throw new RangeError(`播报文本超过安全上限 ${SOFT_TTS_TEXT_BYTES} 字节（当前 ${textBytes.length} 字节）`);
+  if (opts.enforceSoftCap === true && textBytes.length > SOFT_TTS_TEXT_BYTES) {
+    throw new RangeError(
+      `播报文本超过单帧软上限 ${SOFT_TTS_TEXT_BYTES} 字节（当前 ${textBytes.length} 字节）`
+    );
   }
+  if (opts.maxTextBytes !== undefined && textBytes.length > opts.maxTextBytes) {
+    throw new RangeError(
+      `播报文本超过上限 ${opts.maxTextBytes} 字节（当前 ${textBytes.length} 字节）`
+    );
+  }
+  const maxPayload = opts.maxPayloadBytes ?? MAX_FRAGMENTED_PAYLOAD_BYTES;
   const totalLen = 2 + voiceBytes.length + textBytes.length;
-  if (totalLen > MAX_PAYLOAD_BYTES) {
-    throw new RangeError(`TTS 载荷超长（${totalLen} > ${MAX_PAYLOAD_BYTES} 字节）`);
+  if (totalLen > maxPayload) {
+    throw new RangeError(`TTS 载荷超长（${totalLen} > ${maxPayload} 字节）`);
   }
   const payload = new Uint8Array(totalLen);
   payload[0] = OPCODE.SPEAK;
