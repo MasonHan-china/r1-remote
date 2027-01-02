@@ -1,4 +1,5 @@
 import {
+  type BlufiCommandAck,
   DEFAULT_MATRIX_CALIBRATION,
   DEFAULT_MOTOR_CALIBRATION,
   encodeBitmapPayload,
@@ -8,8 +9,10 @@ import {
   encodeResetPayload,
   encodeScrollTextPayload,
   encodeSpeakPayload,
+  encodeStartR1Payload,
   encodeStopPayload,
   encodeUnlockAiPayload,
+  parseBlufiNotifyAck,
   type MatrixCalibration,
   type MotorCalibration,
 } from '../protocol/blufi';
@@ -39,6 +42,7 @@ export class R1Controller {
   private readonly disconnectStopTimeoutMs: number;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pulseAbort: AbortController | null = null;
+  private wiggleActive = false;
   private currentMotor = { left: 0, right: 0 };
   private _state: ConnectionState = 'disconnected';
   private motorCal: MotorCalibration;
@@ -58,6 +62,7 @@ export class R1Controller {
   >();
   private logListeners = new Set<(line: string) => void>();
   private estopListeners = new Set<(source: string, isSelf: boolean) => void>();
+  private ackListeners = new Set<(ack: BlufiCommandAck) => void>();
 
   constructor(transport: R1Transport, options: R1ControllerOptions = {}) {
     this.transport = transport;
@@ -161,7 +166,16 @@ export class R1Controller {
       }
     );
 
-    this.transport.onNotify((hex) => this.log(`NOTIFY FF02: ${hex}`));
+    this.transport.onNotify((hex) => {
+      this.log(`NOTIFY FF02: ${hex}`);
+      const ack = parseBlufiNotifyAck(hex);
+      if (ack) {
+        const opHex = `0x${ack.opcode.toString(16)}`;
+        const detail = ack.message ? `: ${ack.message}` : '';
+        this.log(`回包 ${opHex} 状态=${ack.status}${ack.ok ? ' (成功)' : ' (异常)'}${detail}`);
+        for (const cb of this.ackListeners) cb(ack);
+      }
+    });
     this.transport.onDisconnect((reason) => {
       if (this.handlingWriteDisconnect || this.disconnectingPromise) return;
       this.stopSessionId++;
@@ -218,6 +232,10 @@ export class R1Controller {
     return this.currentMotor.left !== 0 || this.currentMotor.right !== 0;
   }
 
+  get isWiggling(): boolean {
+    return this.wiggleActive;
+  }
+
   get isDisconnecting(): boolean {
     return this.disconnectingPromise !== null;
   }
@@ -253,6 +271,11 @@ export class R1Controller {
   onEmergencyStop(cb: (source: string, isSelf: boolean) => void): () => void {
     this.estopListeners.add(cb);
     return () => this.estopListeners.delete(cb);
+  }
+
+  onCommandAck(cb: (ack: BlufiCommandAck) => void): () => void {
+    this.ackListeners.add(cb);
+    return () => this.ackListeners.delete(cb);
   }
 
   async connect(options?: ConnectOptions): Promise<void> {
@@ -438,6 +461,8 @@ export class R1Controller {
       return this.ensureStopped(true);
     }
 
+    // Direct manual driving takeover must cancel any in-flight wiggle or wheel pulse immediately
+    this.cancelPulse();
     this.motorCommandGen++;
     this.motorNeedsStop = true;
     this.stopInFlight = null;
@@ -522,6 +547,79 @@ export class R1Controller {
         await this.ensureStopped(true);
       }
     }
+  }
+
+  /**
+   * Strictly bounded in-place differential wiggle for optional AI reply animation.
+   * Hard-capped to speed <= 40 and total duration <= 250ms; immediately stops (0,0) on abort/finish.
+   */
+  async wiggleCelebrate(speed = 32, durationMs = 220): Promise<void> {
+    if (this.disconnectingPromise || !this.transport.isConnected) {
+      return;
+    }
+    const safeSpeed = Math.min(40, Math.max(15, Math.abs(Math.round(Number.isFinite(speed) ? speed : 32))));
+    const safeTotalMs = Math.min(250, Math.max(80, Math.round(Number.isFinite(durationMs) ? durationMs : 220)));
+    const halfMs = Math.floor(safeTotalMs / 2);
+
+    this.cancelPulse();
+    const ctrl = new AbortController();
+    this.pulseAbort = ctrl;
+    this.wiggleActive = true;
+
+    const waitMs = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (ctrl.signal.aborted || ms <= 0) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          ctrl.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        ctrl.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+    try {
+      this.motorCommandGen++;
+      this.motorNeedsStop = true;
+      this.stopInFlight = null;
+      this.currentMotor = { left: safeSpeed, right: -safeSpeed };
+      await this.queue.enqueue(encodeMotorPayload(safeSpeed, -safeSpeed, this.motorCal), true);
+      await waitMs(halfMs);
+
+      if (!ctrl.signal.aborted && !this.disconnectingPromise && this.transport.isConnected) {
+        this.motorCommandGen++;
+        this.motorNeedsStop = true;
+        this.stopInFlight = null;
+        this.currentMotor = { left: -safeSpeed, right: safeSpeed };
+        await this.queue.enqueue(encodeMotorPayload(-safeSpeed, safeSpeed, this.motorCal), true);
+        await waitMs(safeTotalMs - halfMs);
+      }
+    } finally {
+      if (this.pulseAbort === ctrl) {
+        this.pulseAbort = null;
+        this.wiggleActive = false;
+      }
+      if (!ctrl.signal.aborted && !this.disconnectingPromise) {
+        await this.ensureStopped(true);
+      }
+    }
+  }
+
+  /**
+   * Immediately abort an in-flight wiggleCelebrate() animation and ensure motors stop (0, 0).
+   * No-op when not wiggling so it never interferes with manual driving.
+   */
+  cancelWiggle(): Promise<void> {
+    if (!this.wiggleActive) {
+      return Promise.resolve();
+    }
+    this.wiggleActive = false;
+    return this.ensureStopped(true);
   }
 
   async speak(text: string, voice = 'longqiang_v2'): Promise<void> {
@@ -639,7 +737,21 @@ export class R1Controller {
     await this.queue.enqueue(encodeUnlockAiPayload(), true);
   }
 
-  async openAiChat(roleId = 0, forceStop = false): Promise<void> {
+  async startR1(forceStop = false): Promise<void> {
+    if (this.disconnectingPromise) throw new Error('正在断开蓝牙，请稍后重试');
+    if (forceStop || this.isDriving || this.motorNeedsStop) {
+      await this.requireStoppedBeforeControl();
+    } else {
+      this.cancelPulse();
+      this.stopHeartbeat();
+      this.currentMotor = { left: 0, right: 0 };
+      this.queue.dropPendingMotorCommands();
+    }
+    this.log('发送开始指令 (0x49)');
+    await this.queue.enqueue(encodeStartR1Payload(), true);
+  }
+
+  async openAiChat(roleId = 1, forceStop = false): Promise<void> {
     if (this.disconnectingPromise) throw new Error('正在断开蓝牙，请稍后重试');
     if (forceStop || this.isDriving || this.motorNeedsStop) {
       await this.requireStoppedBeforeControl();
@@ -681,6 +793,7 @@ export class R1Controller {
       this.pulseAbort.abort();
       this.pulseAbort = null;
     }
+    this.wiggleActive = false;
   }
 
   private stopHeartbeat(): void {

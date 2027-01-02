@@ -6,7 +6,8 @@
 ## 技术栈
 - 前端：`web/` — Vite（`base: './'`）+ TypeScript + Vitest + PWA + Capacitor 8.7.2（`@capacitor/android@8.7.2`、`@capacitor/app@8.1.3`、`@capacitor-community/bluetooth-le@8.4.0`）
 - 桥接后端：`bridge/server.py` — Python 3.13 + `bleak` + `aiohttp`（WebSocket `/ws` + `/api/health` + 托管 `web/dist`）
-- 协议单一真源：前端 TS 唯一负责 `0x40`–`0x47` 业务 payload 编码；物理 BLE 连接持有者（`NativeBleTransport`、`WebBluetoothTransport` 或 `bridge/server.py`）唯一负责封装 4 字节 BluFi 帧头与递增 `seq`。
+- 协议单一真源：前端 TS 唯一负责 `0x40`–`0x49` 业务 payload 编码与 `FF02` 状态回包解析；物理 BLE 连接持有者（`NativeBleTransport`、`WebBluetoothTransport` 或 `bridge/server.py`）唯一负责封装 4 字节 BluFi 帧头与递增 `seq`。
+- App 端 AI 对话模块：`web/src/ai/`（`config.ts`、`client.ts`、`streamParser.ts`、`micRecorder.ts`、`chatController.ts`）— BYOK 国内直连 ASR + 流式 SSE LLM → `0x43` 首句抢发朗读 + `0x47` 点阵表情联动。
 
 ## 硬护栏（违反即 Critical）
 1. **BluFi `seq` 归属物理 BLE 连接持有者**：`R1Transport` 只传业务 payload（`[opcode, ...args]`），严禁前端预拼 BluFi 帧头。每次物理 BLE 建立连接归零 `seq=0`，仅在确认写入成功后自增。
@@ -19,7 +20,7 @@
 5. **帧长度、BluFi 多包分片与 MTU 硬校验**：单帧 BluFi `data_len <= 255`；`0x43` 语音载荷支持经标准 ESP32 BluFi 多包分片（`FRAG 0x10`，非末片含 2B LE 剩余长度、末片 `FRAG=0`）突破单帧限制，协议总载荷上限 `1024` 字节，应用层长文本上限 `2000` 字并按标点/Unicode 码点安全切分至 `<= 240B/段`（绝不截断半个多字节字符或 emoji）；`0x46` 滚动文字文本 `<= 253` 字节；同一逻辑指令的全部分片须在串行锁内原子写出不穿插电机心跳，分片中途遇急停/断连/超时/写错须立刻中止剩余分片并断开重置 BLE 杜绝半包污染。
 6. **PWA 与原生/桥接入口隔离**：`detectAppMode()` 必须优先检测 `Capacitor.isNativePlatform()` 进入 `capacitor-ble`；仅在 `web-bluetooth` 纯网页模式注册 SW；原生模式与桥接模式绝不注册 SW。原生模式通过 `BleClient.getMtu()` 计算 `maxChunk = min(255, max(16, mtu - 7))` 对每片校验 `frame.length <= mtu - 3`，超逻辑总上限（`>1024B`）抛非致命 `PayloadTooLargeError` 不得误断连。
 7. **局域网桥接安全与网卡过滤**：启动生成 6 位随机 `token` 拼入终端二维码链接（`?token=xxx`），WS 握手校验 token，不开放 `*` CORS；选局域网 IP 时优先物理私网段，过滤 `198.18.0.0/15`（FlClash TUN）、`127.*`、`169.254.*`。
-8. **安全与发布纪律**：严禁提交密钥/手机号/隐私；未经用户明确授权严禁 `git push` 或线上部署。
+8. **安全、BYOK 密钥隔离与发布纪律**：严禁提交密钥/手机号/隐私；BYOK AI Key 仅存本机 `localStorage`（`AndroidManifest.xml` 保持 `android:allowBackup="false"` 与 `android:dataExtractionRules="@xml/data_extraction_rules"` 禁止云备份与 D2D 迁移，切换服务商清空旧密钥并拦截跨源复用，URL 强制 `https://` 或本机 `localhost` 且禁 `?/#`，异常/日志全量脱敏）；Android WebView 麦克风权限仅放行严格同源 `RESOURCE_AUDIO_CAPTURE`；AI 说话微摆默认关闭且开启时硬限速度 `<= 40`、时长 `<= 250ms`，中止 AI 或编排必立停 `(0,0)`；未经用户明确授权严禁 `git push` 或线上部署。
 
 ## 常用门禁命令
 - 前端单测：`cd web && npm test`

@@ -120,6 +120,7 @@ en0: flags=8863<UP,BROADCAST> mtu 1500
         validate_payload(bytes([0x46, 3, 0x48, 0x69]))
         validate_payload(bytes([0x47, 3]) + bytes(15))
         validate_payload(bytes([0x48]))
+        validate_payload(bytes([0x49]))
 
         # Disallowed opcodes & empty/oversize payloads
         for bad in (
@@ -129,7 +130,8 @@ en0: flags=8863<UP,BROADCAST> mtu 1500
             bytes([0x42]),                # 0x42 missing roleId
             bytes([0x42, 0x01, 0x02]),    # 0x42 must be 2B
             bytes([0x48, 0x00]),          # 0x48 must be 1B
-            bytes([0x49]),                # unknown opcode
+            bytes([0x49, 0x00]),          # 0x49 must be 1B
+            bytes([0x4A]),                # unknown opcode
             bytes([0x99]),
             bytes([0x40, 0x00]),          # 0x40 must be 1B
             bytes([0x44, 0x00]),          # 0x44 must be 1B
@@ -414,6 +416,16 @@ class BridgeCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f[4:] for f in ble_ai.frames], [bytes([0x41, 50, 50]), bytes([0x41, 0, 0]), bytes([0x42, 0])])
         self.assertTrue(any(e.get("type") == "emergency_stop" for e in events_ai))
         self.assertIsNone(core_ai.active_driver_id)
+
+        # 0x49 (xbr1_start) ALSO interrupts active driver atomically
+        now[0] += 1.0
+        await core_ai.send_payload("phoneA", bytes([0x41, 40, 40]))
+        await core_ai.send_payload("phoneB", bytes([0x49]))
+        self.assertEqual(
+            [f[4:] for f in ble_ai.frames[-3:]],
+            [bytes([0x41, 40, 40]), bytes([0x41, 0, 0]), bytes([0x49])],
+        )
+        self.assertIsNone(core_ai.active_driver_id)
         await core_ai.shutdown()
 
         # 5. If STOP fails twice before 0x42/0x40, bridge MUST safe-disconnect BLE and NEVER send 0x42!
@@ -607,6 +619,10 @@ class BridgeHttpWsTests(AioHTTPTestCase):
         self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
         self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
         self.assertIn("default-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+        self.assertIn(
+            "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:* ws: wss:",
+            resp.headers.get("Content-Security-Policy", ""),
+        )
         self.assertNotIn("Access-Control-Allow-Origin", resp.headers)
         self.assertEqual(await resp.json(), {"ok": True, "mode": "bridge"})
 

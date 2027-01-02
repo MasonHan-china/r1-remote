@@ -659,9 +659,9 @@ input[type='range'] {
   border-color: #bae6fd;
 }
 
-/* Native AI Chat Card */
+/* App-Side AI Voice Chat Card */
 .ai-chat-card {
-  border-color: rgba(56, 189, 248, 0.35);
+  border-color: rgba(56, 189, 248, 0.38);
   background: linear-gradient(180deg, rgba(19, 28, 49, 0.98), rgba(15, 23, 42, 0.98));
 }
 .ai-chat-btn {
@@ -669,6 +669,163 @@ input[type='range'] {
   font-size: 15px;
   font-weight: 800;
   letter-spacing: 0.4px;
+}
+.ai-chat-log {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  min-height: 76px;
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(6, 10, 20, 0.82);
+  border: 1px solid var(--border);
+}
+.ai-chat-empty {
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  padding: 14px 8px;
+  line-height: 1.55;
+}
+.ai-bubble {
+  max-width: 88%;
+  padding: 8px 11px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.ai-bubble.user {
+  align-self: flex-end;
+  background: rgba(2, 132, 199, 0.28);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+}
+.ai-bubble.assistant {
+  align-self: flex-start;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.ai-bubble-meta {
+  font-size: 11px;
+  color: var(--cyan);
+  margin-bottom: 3px;
+  font-weight: 600;
+}
+.ai-hold-btn {
+  width: 100%;
+  min-height: 50px;
+  border-radius: 14px;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.3px;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.35;
+  padding: 10px 12px;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.ai-hold-btn.hold-active {
+  touch-action: none;
+}
+.ai-hold-btn.recording {
+  background: linear-gradient(135deg, #dc2626, #ef4444);
+  color: #fff;
+  box-shadow: 0 0 22px rgba(239, 68, 68, 0.55);
+  transform: scale(0.99);
+}
+.ai-unconfigured-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: #fde68a;
+  line-height: 1.5;
+}
+.ai-status-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--cyan);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-status-pill.ok {
+  background: rgba(34, 197, 94, 0.16);
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.38);
+}
+.ai-status-pill.err {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.42);
+}
+.ai-status-pill.busy {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.4);
+}
+.native-ai-details {
+  padding: 12px 14px;
+}
+.native-ai-details > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+  user-select: none;
+}
+.native-ai-details > summary::-webkit-details-marker {
+  display: none;
+}
+.native-ai-details[open] > summary {
+  color: var(--text);
+  margin-bottom: 10px;
+}
+.native-ai-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.native-ai-body .row-between {
+  flex-wrap: wrap;
+}
+.native-ai-body .btn {
+  white-space: normal;
+  text-align: center;
+  line-height: 1.35;
+  padding: 10px 12px;
+}
+.ai-key-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-key-wrap > .text-input {
+  flex: 1;
+  min-width: 0;
 }
 
 /* Sequencer */
@@ -914,10 +1071,18 @@ input[type='range'] {
   gap: 14px;
 }
 
+.drawer > .card {
+  flex-shrink: 0;
+}
+.drawer .card > .field-item {
+  flex: 0 0 auto;
+}
+
 .toggle-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 8px 0;
   border-bottom: 1px solid var(--border);
   font-size: 13px;
@@ -925,6 +1090,7 @@ input[type='range'] {
 .toggle-row input[type='checkbox'] {
   width: 20px;
   height: 20px;
+  flex-shrink: 0;
   accent-color: var(--cyan);
 }
 

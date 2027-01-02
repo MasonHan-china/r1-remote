@@ -72,6 +72,14 @@ jobs:
           import sys, xml.etree.ElementTree as ET
           NS = "{http://schemas.android.com/apk/res/android}"
           root = ET.parse(sys.argv[1]).getroot()
+          app_el = root.find("application")
+          assert app_el is not None, "Missing <application> element in APK manifest"
+          assert app_el.attrib.get(f"{NS}allowBackup") == "false", (
+              f"Expected android:allowBackup='false', got {app_el.attrib.get(f'{NS}allowBackup')!r}"
+          )
+          assert app_el.attrib.get(f"{NS}dataExtractionRules") is not None, (
+              f"Expected android:dataExtractionRules to be configured, got {app_el.attrib!r}"
+          )
           perms = {}
           for el in root.findall("uses-permission"):
               name = el.attrib.get(f"{NS}name")
@@ -84,6 +92,7 @@ jobs:
           assert perms.get("android.permission.ACCESS_FINE_LOCATION", {}).get("maxSdkVersion") == "30"
           assert perms.get("android.permission.ACCESS_COARSE_LOCATION", {}).get("maxSdkVersion") == "30"
           assert perms.get("android.permission.BLUETOOTH_CONNECT") is not None
+          assert perms.get("android.permission.RECORD_AUDIO") is not None
           scan = perms.get("android.permission.BLUETOOTH_SCAN")
           flags = (scan or {}).get("usesPermissionFlags")
           assert scan is not None and flags in ("neverForLocation", "0x10000"), f"Invalid BLUETOOTH_SCAN: {scan}"
@@ -194,6 +203,14 @@ jobs:
           NS = "{http://schemas.android.com/apk/res/android}"
           root = ET.parse(sys.argv[1]).getroot()
           assert root.attrib.get("package") == "io.github.r1remote.app", f"Unexpected package: {root.attrib.get('package')}"
+          app_el = root.find("application")
+          assert app_el is not None, "Missing <application> element in APK manifest"
+          assert app_el.attrib.get(f"{NS}allowBackup") == "false", (
+              f"Expected android:allowBackup='false', got {app_el.attrib.get(f'{NS}allowBackup')!r}"
+          )
+          assert app_el.attrib.get(f"{NS}dataExtractionRules") is not None, (
+              f"Expected android:dataExtractionRules to be configured, got {app_el.attrib!r}"
+          )
           perms = {}
           for el in root.findall("uses-permission"):
               name = el.attrib.get(f"{NS}name")
@@ -206,6 +223,7 @@ jobs:
           assert perms.get("android.permission.ACCESS_FINE_LOCATION", {}).get("maxSdkVersion") == "30"
           assert perms.get("android.permission.ACCESS_COARSE_LOCATION", {}).get("maxSdkVersion") == "30"
           assert perms.get("android.permission.BLUETOOTH_CONNECT") is not None
+          assert perms.get("android.permission.RECORD_AUDIO") is not None
           scan = perms.get("android.permission.BLUETOOTH_SCAN")
           flags = (scan or {}).get("usesPermissionFlags")
           assert scan is not None and flags in ("neverForLocation", "0x10000"), f"Invalid BLUETOOTH_SCAN: {scan}"

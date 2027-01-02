@@ -26,7 +26,16 @@ export const OPCODE = {
   SCROLL_TEXT: 0x46,
   BITMAP: 0x47,
   UNLOCK_AI: 0x48,
+  START_R1: 0x49,
 } as const;
+
+export interface BlufiCommandAck {
+  opcode: 0x42 | 0x43;
+  status: number;
+  ok: boolean;
+  message: string;
+  rawHex: string;
+}
 
 export interface VoiceOption {
   id: string;
@@ -213,6 +222,7 @@ export const PRESET_FACES: readonly PresetFace[] = [
 ] as const;
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: false });
 
 export function utf8Bytes(text: string): Uint8Array {
   return encoder.encode(text);
@@ -328,11 +338,56 @@ export function encodeUnlockAiPayload(): Uint8Array {
   return new Uint8Array([OPCODE.UNLOCK_AI]);
 }
 
-export function encodeOpenAiPayload(roleId = 0): Uint8Array {
+export function encodeStartR1Payload(): Uint8Array {
+  return new Uint8Array([OPCODE.START_R1]);
+}
+
+export function encodeOpenAiPayload(roleId = 1): Uint8Array {
   if (!Number.isInteger(roleId) || roleId < 0 || roleId > 255) {
     throw new RangeError(`AI 角色号需为 0..255 整数，收到 ${roleId}`);
   }
   return new Uint8Array([OPCODE.OPEN_AI, roleId & 0xff]);
+}
+
+/**
+ * Parse FF02 BluFi custom-data notification ACK frames for 0x42 (AI) and 0x43 (TTS).
+ * Format after 4-byte BluFi header [0x4d, ctrl, seq, len]: [opcode, status, ...utf8Msg].
+ * Also supports raw unframed [opcode, status, ...utf8Msg] payloads.
+ */
+export function parseBlufiNotifyAck(hex: string): BlufiCommandAck | null {
+  let bytes: Uint8Array;
+  try {
+    bytes = hexToBytes(hex);
+  } catch {
+    return null;
+  }
+  if (bytes.length < 2) return null;
+
+  let body: Uint8Array | null = null;
+  if (bytes.length >= 6 && bytes[0] === BLUFI_CUSTOM_DATA_TYPE) {
+    // Ignore fragmented notification packets for simple status ACKs
+    if ((bytes[1] & BLUFI_CTRL_FRAG) !== 0) return null;
+    const dataLen = bytes[3];
+    if (dataLen < 2 || bytes.length < 4 + dataLen) return null;
+    body = bytes.subarray(4, 4 + dataLen);
+  } else if (bytes[0] === OPCODE.OPEN_AI || bytes[0] === OPCODE.SPEAK) {
+    body = bytes;
+  }
+
+  if (!body || body.length < 2) return null;
+  const opcode = body[0];
+  if (opcode !== OPCODE.OPEN_AI && opcode !== OPCODE.SPEAK) return null;
+
+  const status = body[1];
+  const rawMsg = body.length > 2 ? decoder.decode(body.subarray(2)) : '';
+  const message = rawMsg.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return {
+    opcode,
+    status,
+    ok: status === 0,
+    message,
+    rawHex: bytesToHex(bytes),
+  };
 }
 
 export function encodeMotorPayload(

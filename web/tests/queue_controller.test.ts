@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { R1Controller } from '../src/controller/r1Controller';
+import { SequenceRunner } from '../src/sequencer/runner';
 import {
   bytesToHex,
   encodeClearScreenPayload,
@@ -25,6 +26,7 @@ function createMockTransport(
   let writeCount = 0;
   const disconnectCbs = new Set<(reason?: string) => void>();
   const estopCbs = new Set<(source: string, isSelf: boolean) => void>();
+  const notifyCbs = new Set<(hex: string) => void>();
 
   const transport: R1Transport & {
     sent: typeof sent;
@@ -32,6 +34,7 @@ function createMockTransport(
     disconnectCalls: () => number;
     triggerDisconnect: (reason?: string) => void;
     triggerRemoteEstop: (source: string) => void;
+    triggerNotify: (hex: string) => void;
   } = {
     mode,
     get isConnected() {
@@ -48,6 +51,9 @@ function createMockTransport(
     },
     triggerRemoteEstop: (source) => {
       for (const cb of estopCbs) cb(source, false);
+    },
+    triggerNotify: (hex) => {
+      for (const cb of notifyCbs) cb(hex);
     },
     async connect() {
       if (opts?.failConnectError) throw opts.failConnectError;
@@ -71,7 +77,10 @@ function createMockTransport(
       estopCount++;
       sent.push({ hex: '410000', opts: { reliable: true, emergency: true } });
     },
-    onNotify: () => () => {},
+    onNotify: (cb) => {
+      notifyCbs.add(cb);
+      return () => notifyCbs.delete(cb);
+    },
     onDisconnect: (cb) => {
       disconnectCbs.add(cb);
       return () => disconnectCbs.delete(cb);
@@ -320,5 +329,106 @@ describe('CommandQueue & R1Controller safety', () => {
     await Promise.all([blockerP, queuedPulseP, lifecycleStopP]);
     expect(seqSent).toEqual(['40', '410000']);
     expect(slowCtrl.isDriving).toBe(false);
+  });
+
+  it('supports startR1 (0x49), parses FF02 0x42/0x43 ACKs, and clamps wiggleCelebrate safely', async () => {
+    const mock = createMockTransport('web-bluetooth');
+    const ctrl = new R1Controller(mock, { heartbeatMs: 200 });
+    const acks: Array<{ opcode: number; status: number; ok: boolean }> = [];
+    ctrl.onCommandAck((a) => acks.push({ opcode: a.opcode, status: a.status, ok: a.ok }));
+
+    await ctrl.resetRobot();
+    await ctrl.startR1();
+    await ctrl.unlockAi();
+    await ctrl.openAiChat(1);
+    expect(mock.sent.map((s) => s.hex)).toEqual(['40', '49', '48', '4201']);
+
+    mock.triggerNotify('4d0001024200');
+    mock.triggerNotify('4d0002024301');
+    expect(acks).toEqual([
+      { opcode: 0x42, status: 0, ok: true },
+      { opcode: 0x43, status: 1, ok: false },
+    ]);
+
+    // wiggleCelebrate clamps speed <= 40 (0x28 / 0xd8) and duration <= 250ms, always stops (0,0)
+    mock.sent.length = 0;
+    const wiggleP = ctrl.wiggleCelebrate(99, 999);
+    await vi.advanceTimersByTimeAsync(260);
+    await wiggleP;
+    expect(mock.sent.map((s) => s.hex)).toEqual(['4128d8', '41d828', '410000']);
+    expect(ctrl.isDriving).toBe(false);
+
+    // Aborting wiggleCelebrate mid-way via direct drive() takeover cancels wiggle cleanly without sending (0,0)
+    mock.sent.length = 0;
+    const wTakeover = ctrl.wiggleCelebrate(30, 220);
+    await vi.advanceTimersByTimeAsync(40);
+    await ctrl.drive(50, 50);
+    await vi.advanceTimersByTimeAsync(240);
+    await wTakeover;
+    expect(mock.sent.some((s) => s.hex === '41e21e')).toBe(false); // second wiggle half NEVER ran!
+    expect(mock.sent.some((s) => s.hex === '410000')).toBe(false); // wiggle finally did NOT stop active drive!
+    expect(ctrl.isDriving).toBe(true);
+    await ctrl.drive(0, 0);
+
+    // Aborting wiggleCelebrate mid-way via emergencyStop stops immediately without resuming second half
+    mock.sent.length = 0;
+    const w2 = ctrl.wiggleCelebrate(30, 220);
+    await vi.advanceTimersByTimeAsync(40);
+    await ctrl.emergencyStop('local');
+    await vi.advanceTimersByTimeAsync(300);
+    await w2;
+    expect(mock.sent.map((s) => s.hex)).toEqual(['411ee2', '410000']);
+
+    // cancelWiggle() stops in-flight wiggle immediately (blocking second-half reverse spin)
+    // and leaves controller idle so resetRobot(false) sends 0x40 cleanly
+    mock.sent.length = 0;
+    const w3 = ctrl.wiggleCelebrate(32, 220);
+    await vi.advanceTimersByTimeAsync(40);
+    expect(ctrl.isWiggling).toBe(true);
+    expect(ctrl.isDriving).toBe(true);
+    await ctrl.cancelWiggle();
+    expect(ctrl.isWiggling).toBe(false);
+    expect(ctrl.isDriving).toBe(false);
+    await ctrl.resetRobot(false);
+    await vi.advanceTimersByTimeAsync(300);
+    await w3;
+    expect(mock.sent.map((s) => s.hex)).toEqual(['4120e0', '410000', '40']);
+
+    // cancelWiggle() is a safe no-op during normal manual driving
+    mock.sent.length = 0;
+    await ctrl.drive(50, 50);
+    expect(ctrl.isWiggling).toBe(false);
+    await ctrl.cancelWiggle();
+    expect(ctrl.isDriving).toBe(true);
+    expect(mock.sent.map((s) => s.hex)).toEqual(['413232']);
+    await ctrl.drive(0, 0);
+  });
+
+  it('stops active sequencer move step immediately with (0,0) and clears heartbeat when interrupted by AI query', async () => {
+    const mock = createMockTransport('web-bluetooth');
+    const ctrl = new R1Controller(mock, { heartbeatMs: 200, motorIntervalMs: 50 });
+    const runner = new SequenceRunner();
+
+    const runP = runner.run(
+      [{ id: 'm1', type: 'move', direction: 'forward', speed: 60, durationSec: 5 }],
+      ctrl
+    );
+    await vi.advanceTimersByTimeAsync(250);
+    expect(runner.isRunning).toBe(true);
+    expect(ctrl.isDriving).toBe(true);
+
+    // Mirrors submitAiText / btnAiHoldTalk abort + explicit ensureStopped(true)
+    runner.abort({ stopRobot: false, emitEstop: false });
+    await ctrl.ensureStopped(true);
+    const res = await runP;
+
+    expect(res).toBe('aborted');
+    expect(ctrl.isDriving).toBe(false);
+    expect(mock.sent[mock.sent.length - 1].hex).toBe('410000');
+
+    // No runaway heartbeat frames after interruption
+    const countAfterStop = mock.sent.length;
+    await vi.advanceTimersByTimeAsync(800);
+    expect(mock.sent.length).toBe(countAfterStop);
   });
 });

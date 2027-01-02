@@ -1,12 +1,13 @@
 # 系统架构文档（ARCHITECTURE）
 
-> 状态：Active（Slice 001 + Slice 002 + Slice 003 + Slice 004）
+> 状态：Active（Slice 001 + Slice 002 + Slice 003 + Slice 004 + Slice 005）
 
 ## 1. 总体分层与职责边界
 ```
 +-----------------------------------------------------------------------+
 |         共享前端 (web/, Vite base:'./' + TS + Capacitor 8 壳)          |
 |    Views: Drive | Voice & AI | Matrix(15x8) | Sequencer | Settings    |
+|    AI Engine: web/src/ai/* (BYOK ASR + SSE LLM + Mood + MicRecorder)  |
 |    Audio: DanceMusicPlayer (web/src/audio/danceMusic.ts, 离线合成器)   |
 +----------------------------------+------------------------------------+
                                    |
@@ -43,10 +44,10 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
     - 非末片（`remaining > maxChunk`）：`[0x4D, 0x10, seq & 0xFF, dataLen, remaining & 0xFF, (remaining >> 8) & 0xFF, ...chunk]`（`chunkLen = maxChunk - 2`）；
     - 末片（`remaining <= maxChunk`）：`[0x4D, 0x00, seq & 0xFF, remaining, ...tail]`（无 2 字节长度前缀）；
   - 每次 BLE 物理连接建立时 `seq = 0`；仅在每片写入确认成功后递增 `seq = (seq + 1) & 0xFF`。
-- 业务 Payload 规格（TS 唯一真源，`payload[0]` 必为 opcode；常规指令 `payload.length <= 255`，`0x43` 语音支持分片最高 `MAX_FRAGMENTED_PAYLOAD_BYTES = 1024` 字节；Mac 桥接白名单仅放行 `0x40`–`0x48` 严格长度校验）：
+- 业务 Payload 规格（TS 唯一真源，`payload[0]` 必为 opcode；常规指令 `payload.length <= 255`，`0x43` 语音支持分片最高 `MAX_FRAGMENTED_PAYLOAD_BYTES = 1024` 字节；Mac 桥接白名单仅放行 `0x40`–`0x49` 严格长度校验）：
   - `0x40` 复位：`[0x40]`（1B）
   - `0x41` 电机：`[0x41, int8(left), int8(right)]`（3B，范围 `-100..100`）
-  - `0x42` 开启原生 AI 对话：`[0x42, roleId]`（2B，`roleId` 范围 `0..255`；Mac 桥接白名单严格校验 2 字节）
+  - `0x42` 设置原生 AI 角色：`[0x42, roleId]`（2B，`roleId` 范围 `0..255`，默认 `1`；需配合机身实体 AI 键开麦；Mac 桥接白名单严格校验 2 字节）
   - `0x43` 语音：`[0x43, voiceBytes.length, ...voiceBytes, ...textUtf8Bytes]`
     - 协议分片硬上限：`totalPayload <= 1024` 字节（通过 BluFi `FRAG 0x10` 自动按 MTU 分包写出）
     - 应用层安全分段上限：`SAFE_TTS_SEGMENT_BYTES = 240` 字节 UTF-8（含最长音色头后 `257B <= 269B` 真机实测包络），单次输入支持最高 `2000` 字（Unicode 码点）按标点自动分段连播
@@ -54,7 +55,9 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
   - `0x45` 单点：`[0x45, x, y, on]`（4B）
   - `0x46` 滚动文字：`[0x46, brightness, ...textUtf8Bytes]`（硬上限 `textUtf8Bytes.length <= 253`）
   - `0x47` 自定义 15×8 图案：`[0x47, brightness, ...15Bytes]`（17B；实机验证为列优先、**MSB 顶部**：`bit 7 = 第 0 行`，`bit 0 = 第 7 行`）
-  - `0x48` 解锁原生 AI 模式：`[0x48]`（1B；每次连接后首次唤起 AI 对话前发送，Mac 桥接白名单严格校验 1 字节）
+  - `0x48` 解锁原生 AI 模式：`[0x48]`（1B；Mac 桥接白名单严格校验 1 字节）
+  - `0x49` 开始指令（`xbr1_start`）：`[0x49]`（1B；官方原生 AI 预置序列 `0x40 → 0x49 → 0x48 → 0x42`，Mac 桥接白名单严格校验 1 字节）
+  - `FF02` 状态回包解析（`parseBlufiNotifyAck`）：解析固件经 `FF02` 回传的 `[0x4D, 0x00, seq, len, cmd, status, ...utf8Msg]`（覆盖 `0x42 / 0x43`）并由 `R1Controller.onCommandAck()` 派发给 UI 展示。
 
 ## 3. 模式判定与缓存策略
 1. **唯一判定顺序（`detectAppMode()`）**：
@@ -86,7 +89,7 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
    - **免弹窗回连链路**：验证 `FFFF`/`FF01(write)`/`FF02(notify)` 并完成通知订阅后才持久化 `deviceId`；后续连接优先 MAC 直连（5s），失败时清理后启动 `3.5s` 短扫（空 filters 精确匹配原 MAC，`finally` 必 `stopLEScan`）并重连一次；冷启动静默自动回连失败绝不弹选择器，手动断开后本次运行禁止自动回连；
    - **实测 MTU 分片对齐与超限防护**：连后 `getMtu()` 计算 `maxChunk = min(255, max(16, mtu - 7))`，超出单帧时自动经 BluFi `FRAG=0x10` 分片写出且校验每片 `frame.length <= mtu - 3`；超逻辑总上限（`>1024B`）抛非致命 `PayloadTooLargeError`（绝不断连）；
    - **退后台先停后断**：`R1Controller` 以 `stopSessionId` + `motorCommandGen` + `stopInFlight` 串联 `App.pause` 与 `appStateChange(false)`，冻结后续驾驶、不丢失急停、不重复发 `410000`，默认切后台停车后立即释放 BLE；
-   - **云端构建与出包校验**：`.github/workflows/build-android-apk.yml` 在 `ubuntu-latest`（Node 22 + Temurin JDK 21）分离 PR Debug 校验与 `main` Release PKCS12 签名构建（`gradle.taskGraph.whenReady` 拦截无签名 Release），并通过 `apksigner verify` 核验证书 SHA-256 与 `apkanalyzer manifest print` 核验成品 APK 权限。
+   - **云端构建与出包校验**：`.github/workflows/build-android-apk.yml` 在 `ubuntu-latest`（Node 22 + Temurin JDK 21）分离 PR Debug 校验与 `main` Release PKCS12 签名构建（`gradle.taskGraph.whenReady` 拦截无签名 Release），并通过 `apksigner verify` 核验证书 SHA-256 与 `apkanalyzer manifest print` 核验成品 APK 权限及 `android:allowBackup="false"`。
 6. **局域网访问令牌与物理网卡选择**：
    - `bridge/server.py` 启动生成 6 位随机 `token`，终端打印 `http://<物理局域网IP>:<port>/?token=<token>` 及 ASCII 二维码；
    - 选 IP 优先物理私网段，显式排除 `198.18.0.0/15`（FlClash TUN）、`127.*`、`169.254.*`，支持 `--host` / `--port` 覆盖。
@@ -98,3 +101,7 @@ NativeBleTransport       WebBluetoothTransport          BridgeTransport
    - **锁内原子分片与半包熔断**：前端 `CommandQueue.inFlight` 与桥接 `R1BridgeCore._ble_lock` 保证同一逻辑指令的全部分片原子连续写出，严禁穿插电机心跳；每片写入独立刷新 `1500ms` 空闲超时（含总耗时上限保护）；若急停、断连、写入超时或写错发生在已发首片之后（`partialSent = true`），立即中止后续分片并断开物理 BLE 重置 `seq = 0`，彻底杜绝 ESP32 BluFi 重组缓冲区半包污染；
    - **桥接单客户端防队头阻塞**：`BridgeTransport.sendPayload()` 响应 `AbortSignal` 立即解除本地等待；`bridge/server.py` 将 WS 通道拆分为普通指令串行队列（`cmd_queue`）与优先抢占通道（`emergency_stop` / `disconnect_ble` / `(0,0)` 停车），配合 `_preempt_epoch` 确保看门狗、控车端断连、正常停车、急停与 `SIGINT/SIGTERM` 关机均可毫秒级打断正在写入的多分片长语音；
    - **长文分段与 `epoch` 防幽灵续播**：`web/src/tts/longTts.ts`（`LongTtsPlayer`）按 `。！？；\n` → `，、：` → 空白 → Unicode 码点安全切分至 `<= 240B/段`（绝不截断汉字与 4 字节 emoji），以单调递增 `epoch` + `AbortController` 守护所有异步计时器与回调；再次播报、手动停播、本端/远端急停、编排启停、AI 按钮、切换 Tab/页面隐藏/退后台、打开设置抽屉或断连时立即作废旧任务；`SequenceRunner` 同步支持长台词多段连播并保留 `try/finally` BGM Ducking 恢复。
+9. **App 端 BYOK 语音 AI 对话架构与安全隔离（Slice 005）**：
+   - **配置与密钥隔离（`web/src/ai/config.ts`）**：内置 5 家预设与 5 位儿童伴学角色，公开仓零内置密钥；`validateAiBaseUrl()` 强制 `https://`（仅 `localhost/127.0.0.1/[::1]` 调试放行 `http://`），拒绝内嵌账号口令；API Key 仅存本机 `localStorage`（`r1_ai_byok_v1`），Android `AndroidManifest.xml` 强制 `android:allowBackup="false"` 防止云端/ADB 备份导出；`redactSecret()` 对所有错误、日志与 Toast 脱敏。
+   - **录音与 Android WebView 动态权限（`web/src/ai/micRecorder.ts`、`MainActivity.java`）**：`VoiceRecorder` 硬限 30s 自动停止，编码 16kHz 单声道 WAV，`stop()` 带 `1500ms` 兜底超时与异常防护并在 `finally` 释放全部 `MediaStreamTrack`，区分 `not_started / too_short / error / timeout`；`MainActivity.java` 覆写 `BridgeWebChromeClient.onPermissionRequest` / `onPermissionRequestCanceled`，仅放行严格同源的 `RESOURCE_AUDIO_CAPTURE` 并动态申请 `RECORD_AUDIO`（对 `grant/deny` 做 `IllegalStateException` 防护）。
+   - **流式分句、全链路打断与安全微摆（`web/src/ai/client.ts`、`streamParser.ts`、`chatController.ts`）**：`streamChatCompletion()` 支持 SSE 流式解析与流内 `error` 拦截脱敏；`StreamingReplyParser` 实时剥离跨 chunk 与含空格的 `[mood:...]` 标签、按 `atLineStart` 安全去 Markdown、无标点超长段保留尾部半段防劈词；`AiVoiceChatController` 以单调递增 `epoch` + `AbortController` + 前端 `holdTalkGen` 守护录音/ASR/SSE/`0x43` 全链路，末段保持 `speaking` 状态至估算播完以保障「停止打断」可用，中止时先通过 `controller.cancelWiggle()` 立停 `(0,0)` 再安全下发 `0x40` 停声；说话微摆默认关闭，开启时硬限速度 `<= 40`、总时长 `<= 250ms`；发起文本/语音提问打断编排器时必先强制停轮 `(0,0)`。

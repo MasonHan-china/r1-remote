@@ -3,7 +3,7 @@
 Architecture & Security guarantees (Gate 1 + Gate 2):
 - Authoritative BluFi seq (0..255) owned exclusively by this BLE holder; reset on connect,
   incremented ONLY after write succeeds.
-- Lightweight opcode & frame-structure whitelist (0x40..0x48) prevents
+- Lightweight opcode & frame-structure whitelist (0x40..0x49) prevents
   unauthorized commands, out-of-range motor speeds, or malformed 0x41 frames bypassing watchdog.
 - Atomic lock-guarded estop_epoch + estop_until check eliminates TOCTOU races.
 - 600ms motor watchdog + active_driver_id disconnect stop + SIGINT/SIGTERM stop.
@@ -46,7 +46,7 @@ UUID_NOTIFY = "0000ff02-0000-1000-8000-00805f9b34fb"
 DEFAULT_NAME_PREFIX = "小帮R1"
 DEFAULT_CACHED_ADDR: str | None = None
 
-ALLOWED_OPCODES = frozenset({0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48})
+ALLOWED_OPCODES = frozenset({0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49})
 STOP_PAYLOAD = bytes([0x41, 0x00, 0x00])
 MOTOR_WATCHDOG_SEC = 0.6
 ESTOP_COOLDOWN_SEC = 0.5
@@ -90,7 +90,7 @@ def validate_payload(payload: bytes) -> None:
     if n > 255:
         raise ValueError(f"指令 0x{op:02x} 长度必须在 1..255 字节之间（当前 {n}）")
 
-    if op in (0x40, 0x44, 0x48):
+    if op in (0x40, 0x44, 0x48, 0x49):
         if n != 1:
             raise ValueError(f"指令 0x{op:02x} 必须为 1 字节")
     elif op == 0x41:
@@ -371,7 +371,7 @@ class R1BridgeCore:
         is_motor = payload[0] == 0x41
         is_nonzero_motor = is_motor and (payload[1] != 0 or payload[2] != 0)
         is_normal_stop = is_motor and not is_nonzero_motor
-        is_control_interrupt = payload[0] in (0x40, 0x42, 0x48)
+        is_control_interrupt = payload[0] in (0x40, 0x42, 0x48, 0x49)
 
         # Double-check cooldown BEFORE acquiring lock so a frame submitted during cooldown
         # cannot wait out the lock and execute after estop_until expires.
@@ -690,7 +690,8 @@ TOKEN_KEY = web.AppKey("token", str)
 
 _CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+    "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:* ws: wss:; "
+    "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
 )
 
 

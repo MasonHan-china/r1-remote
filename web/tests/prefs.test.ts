@@ -109,7 +109,8 @@ describe('storage/prefs resilience', () => {
 
     expect(makeUniqueCopyName('快乐舞', ['快乐舞', '快乐舞(2)'])).toBe('快乐舞(3)');
 
-    // Draft meta & AI role persistence
+    // Draft meta & AI role persistence (default AI role is 1 when empty)
+    expect(loadAiRoleId()).toBe(1);
     expect(saveSequenceMeta({ name: '周末狂欢', bgmId: 'cyber_robot' })).toBe(true);
     expect(loadSequenceMeta()).toEqual({ name: '周末狂欢', bgmId: 'cyber_robot' });
     expect(saveAiRoleId(3)).toBe(true);

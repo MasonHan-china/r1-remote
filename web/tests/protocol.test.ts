@@ -9,14 +9,18 @@ import {
   encodeBlufiFrames,
   encodeClearScreenPayload,
   encodeMotorPayload,
+  encodeOpenAiPayload,
   encodePixelPayload,
   encodeResetPayload,
   encodeScrollTextPayload,
   encodeSpeakPayload,
+  encodeStartR1Payload,
+  encodeUnlockAiPayload,
   estimateSpeakDurationSec,
   gridToBitmap15,
   joystickToMotor,
   MAX_FRAGMENTED_PAYLOAD_BYTES,
+  parseBlufiNotifyAck,
   PRESET_FACES,
   SOFT_TTS_TEXT_BYTES,
   wrapBlufiFrame,
@@ -234,5 +238,41 @@ describe('BluFi protocol encoder', () => {
     expect(joystickToMotor(1, 0, 60)).toEqual({ left: 60, right: -60 });
     expect(joystickToMotor(-1, 0, 60)).toEqual({ left: -60, right: 60 });
     expect(estimateSpeakDurationSec('你好呀！')).toBe(3.8);
+  });
+
+  it('encodes 0x49/0x48/0x42 payloads and parses FF02 0x42/0x43 status ACKs', () => {
+    expect(Array.from(encodeStartR1Payload())).toEqual([0x49]);
+    expect(Array.from(encodeUnlockAiPayload())).toEqual([0x48]);
+    expect(Array.from(encodeOpenAiPayload())).toEqual([0x42, 1]);
+    expect(Array.from(encodeOpenAiPayload(3))).toEqual([0x42, 3]);
+
+    // Framed 0x42 success: 4d 00 03 02 42 00
+    const ack42 = parseBlufiNotifyAck('4d0003024200');
+    expect(ack42).toEqual({
+      opcode: 0x42,
+      status: 0,
+      ok: true,
+      message: '',
+      rawHex: '4d0003024200',
+    });
+
+    // Framed 0x43 error with UTF-8 message
+    const errPayload = new Uint8Array([0x43, 0x02, ...new TextEncoder().encode('net_err')]);
+    const framed43 = bytesToHex(wrapBlufiFrame(errPayload, 7));
+    const ack43 = parseBlufiNotifyAck(framed43);
+    expect(ack43).toMatchObject({
+      opcode: 0x43,
+      status: 2,
+      ok: false,
+      message: 'net_err',
+    });
+
+    // Raw unframed 0x42 ACK also supported
+    expect(parseBlufiNotifyAck('4200')).toMatchObject({ opcode: 0x42, status: 0, ok: true });
+
+    // Non-ACK opcodes, fragmented frames, invalid hex return null
+    expect(parseBlufiNotifyAck('4d00010140')).toBeNull();
+    expect(parseBlufiNotifyAck('4d10010402004200')).toBeNull();
+    expect(parseBlufiNotifyAck('zzzz')).toBeNull();
   });
 });

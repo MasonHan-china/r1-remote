@@ -385,8 +385,8 @@ export function saveSavedPrograms(programs: readonly SavedProgram[]): boolean {
 }
 
 export function loadAiRoleId(): number {
-  const v = safeLoad<unknown>(KEYS.AI_ROLE, 0);
-  return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 15 ? v : 0;
+  const v = safeLoad<unknown>(KEYS.AI_ROLE, 1);
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 15 ? v : 1;
 }
 
 export function saveAiRoleId(roleId: number): boolean {

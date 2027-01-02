@@ -1,5 +1,30 @@
 import './styles.css';
 import {
+  AiVoiceChatController,
+  type AiChatSnapshot,
+  type AiHardwareBridge,
+} from './ai/chatController';
+import { testAiConnection } from './ai/client';
+import {
+  AI_PERSONAS,
+  AI_PROVIDER_PRESETS,
+  canUseVoiceAsr,
+  clearAiByokConfig,
+  createDefaultAiConfig,
+  getAiPersona,
+  getProviderPreset,
+  isAiConfigReady,
+  loadAiByokConfig,
+  loadAiPersonaId,
+  redactSecret,
+  saveAiByokConfig,
+  saveAiPersonaId,
+  validateAiBaseUrl,
+  type AiByokConfig,
+  type AiProviderId,
+} from './ai/config';
+import { MAX_RECORD_DURATION_MS, VoiceRecorder } from './ai/micRecorder';
+import {
   DanceMusicPlayer,
   MUSIC_TRACKS,
   type MusicTrackId,
@@ -7,6 +32,7 @@ import {
 import { R1Controller } from './controller/r1Controller';
 import {
   asciiToGrid,
+  type BlufiCommandAck,
   cloneGrid,
   createEmptyGrid,
   estimateSpeakDurationSec,
@@ -129,6 +155,8 @@ async function bootstrap() {
   const runner = new SequenceRunner();
   const danceMusic = new DanceMusicPlayer();
   const longTts = new LongTtsPlayer();
+  const aiChat = new AiVoiceChatController();
+  const voiceRecorder = new VoiceRecorder();
 
   // App UI State
   let activePhoneTab: TabKey = 'drive';
@@ -149,6 +177,15 @@ async function bootstrap() {
   let seqRunGen = 0;
   let seqSpeaking = false;
   let addStepType: AddStepKind | null = null;
+  let aiConfig: AiByokConfig = loadAiByokConfig();
+  let aiPersonaId: string = loadAiPersonaId();
+  aiChat.setPersona(aiPersonaId);
+  let recordElapsedMs = 0;
+  let holdTalkPointerId: number | null = null;
+  let holdTalkGen = 0;
+  let aiCfgTestAbort: AbortController | null = null;
+  let lastNativeAckText = '未收到 FF02 回包';
+  let lastNativeAckClass = '';
   let aiRoleId = loadAiRoleId();
   let aiUnlockedThisConn = false;
   let aiTurnCount = 0;
@@ -258,19 +295,41 @@ async function bootstrap() {
             <section class="panel" data-tab="voice" id="panel-voice">
               <div class="card ai-chat-card">
                 <div class="card-header">
-                  <span class="card-title">🤖 小帮 R1 原生 AI 对话（免按机身按键）</span>
-                  <span class="seq-meta-badge" id="ai-status-badge">待唤起</span>
+                  <span class="card-title">🤖 AI 伴学对话（免按机身键）</span>
+                  <div class="row" style="gap:6px;flex-wrap:wrap">
+                    <span class="ai-status-pill" id="ai-chat-phase-badge">待配置</span>
+                    <button class="btn btn-sm" id="btn-ai-config">⚙️ 配置 AI Key</button>
+                    <button class="btn btn-sm" id="btn-ai-clear" aria-label="清空对话历史">清空</button>
+                  </div>
                 </div>
-                <button class="btn btn-primary ai-chat-btn" id="btn-ai-chat">🎙️ 开始 AI 对话</button>
-                <div class="row" style="flex-wrap:wrap">
-                  <div class="chip-grid" id="ai-role-chips" style="flex:1"></div>
+
+                <div class="chip-grid" id="ai-persona-chips"></div>
+                <div class="hint" id="ai-persona-subtitle"></div>
+
+                <div class="ai-unconfigured-box" id="ai-unconfigured-banner" style="display:none">
+                  <span>尚未配置 API Key（仅存本机，推荐阿里云百炼或硅基流动，单 Key 同时支持语音识别+对话）。</span>
+                  <button class="btn btn-primary btn-sm" id="btn-ai-quick-setup">立即配置</button>
                 </div>
+
+                <div class="ai-chat-log" id="ai-chat-log"></div>
+
+                <div class="tts-progress-bar" id="ai-chat-progress" style="display:none">
+                  <div class="tts-progress-top">
+                    <span class="tts-progress-label" id="ai-chat-progress-label">正在思考...</span>
+                    <button class="btn btn-danger btn-sm" id="btn-ai-stop">⏹ 停止打断</button>
+                  </div>
+                  <div class="tts-progress-preview" id="ai-chat-progress-preview"></div>
+                </div>
+
+                <button class="btn btn-primary ai-hold-btn" id="btn-ai-hold-talk">🎙️ 按住说话（最长 30 秒，松开发送）</button>
+
                 <div class="row">
-                  <button class="btn btn-sm" style="flex:1" id="btn-ai-unlock">🔓 仅解锁 AI (0x48)</button>
-                  <button class="btn btn-sm btn-outline-danger" style="flex:1" id="btn-ai-exit">⏹ 退出/复位 (0x40)</button>
+                  <input class="text-input" id="ai-text-input" placeholder="打字或用手机输入法语音提问..." />
+                  <button class="btn btn-primary" id="btn-ai-send">发送</button>
                 </div>
-                <div class="hint" id="ai-chat-hint">
-                  点上方按钮即可远程让小车开启收音（首次自动解锁 0x48 再发 0x42），直接对着小车说话即可；听完回答再点一次继续下一句。需小车已连家里 Wi-Fi，不同角色号可按实机效果切换。
+
+                <div class="hint" id="ai-conn-hint">
+                  提示：连接小帮 R1 后，AI 回答会首句抢发通过小车朗读并同步点阵表情（默认关闭轮子微摆，安全防跌落）。
                 </div>
               </div>
 
@@ -306,6 +365,30 @@ async function bootstrap() {
                 <span class="card-title">一键快捷短语</span>
                 <div class="chip-grid" id="phrase-chips"></div>
               </div>
+
+              <details class="card native-ai-details" id="native-ai-details">
+                <summary>
+                  <span>🔧 原生机身按键 AI 辅助（需按小车实体键）</span>
+                  <span class="ai-status-pill" id="ai-status-badge">展开</span>
+                </summary>
+                <div class="native-ai-body">
+                  <div class="row-between">
+                    <span class="hint">FF02 硬件回包状态</span>
+                    <span class="ai-status-pill" id="native-ai-ack-badge">未收到 FF02 回包</span>
+                  </div>
+                  <button class="btn btn-sm" id="btn-ai-chat">🚀 一键预设官方角色 (0x40→0x49→0x48→0x42)</button>
+                  <div class="row" style="flex-wrap:wrap">
+                    <div class="chip-grid" id="ai-role-chips" style="flex:1"></div>
+                  </div>
+                  <div class="row">
+                    <button class="btn btn-sm" style="flex:1" id="btn-ai-unlock">🔓 仅解锁 (0x48)</button>
+                    <button class="btn btn-sm btn-outline-danger" style="flex:1" id="btn-ai-exit">⏹ 复位小车 (0x40)</button>
+                  </div>
+                  <div class="hint" id="ai-chat-hint">
+                    实机固件将原生开麦绑定在机身实体 AI 键。本区仅用于提前发送官方序列解锁并预置角色（默认角色 1），收到 0x42 成功回包后仍需短按机身 AI 按键开麦；日常免按键对话请直接使用上方「AI 伴学对话」。
+                  </div>
+                </div>
+              </details>
             </section>
 
             <!-- MATRIX PANEL -->
@@ -516,6 +599,68 @@ async function bootstrap() {
         </div>
       </div>
     </div>
+
+    <!-- AI BYOK Configuration Drawer -->
+    <div class="drawer-backdrop" id="ai-config-backdrop">
+      <div class="drawer" role="dialog" aria-label="AI 语音对话 BYOK 配置">
+        <div class="row-between">
+          <strong style="font-size:16px">🤖 AI 语音对话配置（自带 Key）</strong>
+          <button class="btn btn-sm" id="btn-close-ai-config">关闭</button>
+        </div>
+
+        <div class="card">
+          <label class="field-item">
+            <span>1. 选择服务商预设（国内直连免梯子）</span>
+            <select class="select-input" id="ai-cfg-provider">
+              ${AI_PROVIDER_PRESETS.map((p) => `<option value="${p.id}">${p.name} · ${p.badge}</option>`).join('')}
+            </select>
+          </label>
+          <div class="hint" id="ai-cfg-provider-hint"></div>
+
+          <label class="field-item">
+            <span>2. 接口地址（Base URL，须 https://）</span>
+            <input class="text-input" id="ai-cfg-base-url" type="url" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" autocomplete="off" spellcheck="false" />
+          </label>
+
+          <label class="field-item">
+            <span>3. API Key（仅存本机，严禁外传）</span>
+            <div class="ai-key-wrap">
+              <input class="text-input" id="ai-cfg-api-key" type="password" placeholder="粘贴你的 API Key" autocomplete="off" spellcheck="false" />
+              <button class="btn btn-sm" type="button" id="btn-ai-key-toggle" aria-label="切换显示密钥">👁️</button>
+            </div>
+          </label>
+
+          <label class="field-item">
+            <span>4. 对话模型（LLM Model）</span>
+            <input class="text-input" id="ai-cfg-model" type="text" placeholder="qwen-plus" autocomplete="off" spellcheck="false" />
+          </label>
+
+          <label class="field-item">
+            <span>5. 语音识别模型（ASR Model，留空则仅用输入框/输入法语音）</span>
+            <input class="text-input" id="ai-cfg-asr-model" type="text" placeholder="qwen3-asr-flash / FunAudioLLM/SenseVoiceSmall" autocomplete="off" spellcheck="false" />
+          </label>
+
+          <label class="toggle-row">
+            <span>说话时原地轻摆身体（默认关闭 · ≤0.25s · 桌面慎开）</span>
+            <input type="checkbox" id="ai-cfg-wiggle" />
+          </label>
+
+          <div class="row" style="flex-wrap:wrap">
+            <button class="btn btn-sm" style="flex:1" id="btn-ai-cfg-test">🔌 测试连通</button>
+            <button class="btn btn-primary btn-sm" style="flex:1" id="btn-ai-cfg-save">💾 保存配置</button>
+          </div>
+          <button class="btn btn-outline-danger btn-sm" id="btn-ai-cfg-clear">🗑️ 清除本地配置与密钥</button>
+          <div class="hint" id="ai-cfg-test-result"></div>
+        </div>
+
+        <div class="warn-box">
+          <strong>隐私与安全承诺：</strong><br />
+          1. API Key 仅保存在当前设备本地 <code>localStorage</code>（不上传本软件任何服务器；请勿在公共设备上长期保留，用完可一键清除），本软件公开仓库零内置密钥；<br />
+          2. 语音与文本请求由本机直连你配置的大模型接口，不经过任何第三方中转；<br />
+          3. 异常提示与日志均自动脱敏，绝不打印完整密钥。
+        </div>
+      </div>
+    </div>
   `;
 
   // Element references
@@ -540,7 +685,34 @@ async function bootstrap() {
   const btnAiExit = document.getElementById('btn-ai-exit') as HTMLButtonElement;
   const aiRoleChipsEl = document.getElementById('ai-role-chips')!;
   const aiStatusBadge = document.getElementById('ai-status-badge')!;
+  const nativeAiAckBadge = document.getElementById('native-ai-ack-badge')!;
   const aiChatHint = document.getElementById('ai-chat-hint')!;
+  const aiChatPhaseBadge = document.getElementById('ai-chat-phase-badge')!;
+  const aiPersonaChipsEl = document.getElementById('ai-persona-chips')!;
+  const aiPersonaSubtitle = document.getElementById('ai-persona-subtitle')!;
+  const aiUnconfiguredBanner = document.getElementById('ai-unconfigured-banner')!;
+  const aiChatLogEl = document.getElementById('ai-chat-log')!;
+  const aiChatProgressEl = document.getElementById('ai-chat-progress')!;
+  const aiChatProgressLabel = document.getElementById('ai-chat-progress-label')!;
+  const aiChatProgressPreview = document.getElementById('ai-chat-progress-preview')!;
+  const btnAiStop = document.getElementById('btn-ai-stop') as HTMLButtonElement;
+  const btnAiHoldTalk = document.getElementById('btn-ai-hold-talk') as HTMLButtonElement;
+  const aiTextInput = document.getElementById('ai-text-input') as HTMLInputElement;
+  const btnAiSend = document.getElementById('btn-ai-send') as HTMLButtonElement;
+  const aiConnHint = document.getElementById('ai-conn-hint')!;
+  const aiConfigBackdrop = document.getElementById('ai-config-backdrop')!;
+  const aiCfgProvider = document.getElementById('ai-cfg-provider') as HTMLSelectElement;
+  const aiCfgProviderHint = document.getElementById('ai-cfg-provider-hint')!;
+  const aiCfgBaseUrl = document.getElementById('ai-cfg-base-url') as HTMLInputElement;
+  const aiCfgApiKey = document.getElementById('ai-cfg-api-key') as HTMLInputElement;
+  const btnAiKeyToggle = document.getElementById('btn-ai-key-toggle') as HTMLButtonElement;
+  const aiCfgModel = document.getElementById('ai-cfg-model') as HTMLInputElement;
+  const aiCfgAsrModel = document.getElementById('ai-cfg-asr-model') as HTMLInputElement;
+  const aiCfgWiggle = document.getElementById('ai-cfg-wiggle') as HTMLInputElement;
+  const btnAiCfgTest = document.getElementById('btn-ai-cfg-test') as HTMLButtonElement;
+  const btnAiCfgSave = document.getElementById('btn-ai-cfg-save') as HTMLButtonElement;
+  const btnAiCfgClear = document.getElementById('btn-ai-cfg-clear') as HTMLButtonElement;
+  const aiCfgTestResult = document.getElementById('ai-cfg-test-result')!;
   const voiceChipsEl = document.getElementById('voice-chips')!;
   const phraseChipsEl = document.getElementById('phrase-chips')!;
   const brightnessSlider = document.getElementById('brightness-slider') as HTMLInputElement;
@@ -574,6 +746,68 @@ async function bootstrap() {
       danceMusic.stop();
     }
   };
+  const aiHardware: AiHardwareBridge = {
+    isConnected: () => controller.state === 'connected',
+    speak: async (seg, voice) => {
+      await controller.speak(seg, voice);
+    },
+    showFace: async (faceId) => {
+      const face = PRESET_FACES.find((f) => f.id === faceId);
+      if (!face || controller.state !== 'connected') return;
+      await controller.sendBitmap(asciiToGrid(face.art), matrixBrightness);
+    },
+    wiggleCelebrate: async () => {
+      if (
+        !aiConfig.wiggleOnSpeak ||
+        controller.state !== 'connected' ||
+        controller.isDriving ||
+        runner.isRunning
+      ) {
+        return;
+      }
+      await controller.wiggleCelebrate(32, 220);
+    },
+    stopWiggle: () => {
+      if (!controller.isWiggling) return;
+      return controller.cancelWiggle();
+    },
+    resetSpeechIfSafe: async () => {
+      if (controller.state === 'connected' && !controller.isDriving && !runner.isRunning) {
+        aiFlowEpoch++;
+        aiUnlockedThisConn = false;
+        aiTurnCount = 0;
+        syncAiControls();
+        await controller.resetRobot(false);
+      }
+    },
+  };
+
+  const resetHoldTalkButton = () => {
+    const pid = holdTalkPointerId;
+    holdTalkPointerId = null;
+    recordElapsedMs = 0;
+    btnAiHoldTalk.classList.remove('recording');
+    if (pid !== null) {
+      try {
+        if (btnAiHoldTalk.hasPointerCapture(pid)) {
+          btnAiHoldTalk.releasePointerCapture(pid);
+        }
+      } catch {}
+    }
+  };
+
+  const stopAiChat = (opts?: { sendResetIfSafe?: boolean }): boolean => {
+    holdTalkGen++;
+    const wasRecording = voiceRecorder.isRecording;
+    voiceRecorder.cancel();
+    resetHoldTalkButton();
+    const wasChatActive = aiChat.stop({
+      sendResetIfSafe: opts?.sendResetIfSafe,
+      hardware: aiHardware,
+    });
+    return wasRecording || wasChatActive;
+  };
+
   const stopLongTts = (opts?: { sendResetIfSafe?: boolean }): boolean => {
     const wasPlaying = longTts.stop();
     if (
@@ -627,7 +861,8 @@ async function bootstrap() {
         stopLocalActivityOnly();
       }
       if (activePhoneTab === 'voice' && nextTab !== 'voice') {
-        stopLongTts();
+        stopAiChat({ sendResetIfSafe: true });
+        stopLongTts({ sendResetIfSafe: true });
       }
       activePhoneTab = nextTab;
       if (activePhoneTab !== 'drive') activeTabletRightTab = activePhoneTab;
@@ -641,7 +876,8 @@ async function bootstrap() {
         stopLocalActivityOnly();
       }
       if (activeTabletRightTab === 'voice' && nextRight !== 'voice') {
-        stopLongTts();
+        stopAiChat({ sendResetIfSafe: true });
+        stopLongTts({ sendResetIfSafe: true });
       }
       activeTabletRightTab = nextRight;
       activePhoneTab = activeTabletRightTab;
@@ -663,6 +899,10 @@ async function bootstrap() {
     brandTitle.textContent =
       st === 'connected' && controller.deviceName ? controller.deviceName : '小帮 R1';
     renderRememberedInfo();
+    aiConnHint.textContent =
+      st === 'connected'
+        ? `已连接 ${controller.deviceName || '小帮 R1'}：AI 回答将首句抢发通过小车朗读并同步点阵表情${aiConfig.wiggleOnSpeak ? '（已开启≤0.25s原地轻摆）' : '（轮子微摆默认关闭）'}。`
+        : '当前未连接小帮 R1：AI 对话可先在屏幕预览测试；连接小车后自动开口播报并联动点阵表情。';
 
     if (st === 'connected') {
       btnConnect.textContent = '断开释放蓝牙';
@@ -720,17 +960,31 @@ async function bootstrap() {
 
   let prevRenderedState = controller.state;
   controller.onLog(appendLog);
+  controller.onCommandAck((ack: BlufiCommandAck) => {
+    const opHex = `0x${ack.opcode.toString(16)}`;
+    lastNativeAckClass = ack.ok ? 'ok' : 'err';
+    lastNativeAckText = ack.ok
+      ? `${opHex} 成功 (status=0)`
+      : `${opHex} 异常 (status=${ack.status}${ack.message ? ` · ${ack.message}` : ''})`;
+    nativeAiAckBadge.textContent = lastNativeAckText;
+    nativeAiAckBadge.className = `ai-status-pill ${lastNativeAckClass}`;
+  });
   controller.onStateChange((state, reason, isError) => {
     const changed = state !== prevRenderedState;
     prevRenderedState = state;
     renderConnectionState();
     if (state === 'disconnected') {
       aiFlowEpoch++;
+      stopAiChat();
       stopLongTts();
       stopAllMusic();
       resetDriveControl();
       aiUnlockedThisConn = false;
       aiTurnCount = 0;
+      lastNativeAckText = '未收到 FF02 回包';
+      lastNativeAckClass = '';
+      nativeAiAckBadge.textContent = lastNativeAckText;
+      nativeAiAckBadge.className = 'ai-status-pill';
       syncAiControls();
       if (runner.isRunning) {
         // Already disconnected: do NOT emit ghost estop or extra drive(0,0)
@@ -749,6 +1003,7 @@ async function bootstrap() {
   });
   controller.onEmergencyStop((_source, isSelf) => {
     aiFlowEpoch++;
+    stopAiChat();
     stopLongTts();
     stopAllMusic();
     resetDriveControl();
@@ -767,6 +1022,7 @@ async function bootstrap() {
   btnConnect.addEventListener('click', () => {
     if (controller.state === 'connected') {
       aiFlowEpoch++;
+      stopAiChat();
       stopLongTts();
       stopAllMusic();
       resetDriveControl();
@@ -790,6 +1046,7 @@ async function bootstrap() {
   // Emergency stop buttons + lifecycle dead-man's switch
   const triggerEstop = async (source = 'local') => {
     aiFlowEpoch++;
+    stopAiChat();
     stopLongTts();
     stopAllMusic();
     resetDriveControl();
@@ -822,7 +1079,13 @@ async function bootstrap() {
   // Lifecycle stop & native background release (ALWAYS stop preview & program music FIRST!)
   const stopLocalActivityOnly = () => {
     aiFlowEpoch++;
-    stopLongTts();
+    // Re-mask plaintext API key if user leaves app or switches window
+    if (aiCfgApiKey.type !== 'password') {
+      aiCfgApiKey.type = 'password';
+      btnAiKeyToggle.textContent = '👁️';
+    }
+    stopAiChat({ sendResetIfSafe: true });
+    stopLongTts({ sendResetIfSafe: true });
     stopAllMusic();
     const active = controller.isDriving || runner.isRunning;
     resetDriveControl();
@@ -879,6 +1142,9 @@ async function bootstrap() {
   function sendDrive(left: number, right: number) {
     if (left !== 0 || right !== 0) {
       aiFlowEpoch++;
+      if (aiChat.isBusy || voiceRecorder.isRecording) {
+        stopAiChat();
+      }
     }
     if ((left !== 0 || right !== 0) && runner.isRunning) {
       stopAllMusic();
@@ -1006,8 +1272,558 @@ async function bootstrap() {
     p.addEventListener('click', () => updateSpeedUI(Number(p.dataset.speed)));
   });
 
-  // Native AI Dialogue Panel (0x48 unlock + 0x42 open AI chat, hands-free remote trigger)
+  // App-Side Hands-Free AI Voice Chat (BYOK ASR + Streaming SSE LLM -> 0x43 Long TTS + 0x47 Face)
+  function renderAiPersonas() {
+    const active = getAiPersona(aiPersonaId);
+    aiPersonaChipsEl.innerHTML = AI_PERSONAS.map(
+      (p) =>
+        `<button class="chip ${p.id === active.id ? 'active' : ''}" data-persona="${p.id}">${p.icon} ${p.name}</button>`
+    ).join('');
+    aiPersonaSubtitle.textContent = `当前角色：${active.icon} ${active.name}（${active.subtitle}）`;
+    aiPersonaChipsEl.querySelectorAll<HTMLButtonElement>('[data-persona]').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (aiChat.isBusy) {
+          stopAiChat({ sendResetIfSafe: true });
+        }
+        aiPersonaId = b.dataset.persona!;
+        saveAiPersonaId(aiPersonaId);
+        aiChat.setPersona(aiPersonaId);
+        renderAiPersonas();
+      });
+    });
+  }
+
+  function renderAiChatUI(snap: AiChatSnapshot = aiChat.snapshot) {
+    const ready = isAiConfigReady(aiConfig);
+    const asrReady = canUseVoiceAsr(aiConfig);
+    aiUnconfiguredBanner.style.display = ready ? 'none' : 'flex';
+
+    // Phase badge
+    let badgeText = ready ? '就绪' : '未配置 Key';
+    let badgeClass = ready ? 'ok' : '';
+    if (snap.phase === 'recording') {
+      const sec = (recordElapsedMs / 1000).toFixed(1);
+      badgeText = `录音中 ${sec}s`;
+      badgeClass = 'err';
+    } else if (snap.phase === 'transcribing') {
+      badgeText = '语音识别中';
+      badgeClass = 'busy';
+    } else if (snap.phase === 'thinking') {
+      badgeText = '思考中...';
+      badgeClass = 'busy';
+    } else if (snap.phase === 'speaking') {
+      badgeText = `播报第 ${Math.max(1, snap.spokenSegments)} 段`;
+      badgeClass = 'busy';
+    }
+    aiChatPhaseBadge.textContent = badgeText;
+    aiChatPhaseBadge.className = `ai-status-pill ${badgeClass}`.trim();
+
+    // Active progress bar & Stop button
+    if (snap.phase !== 'idle' && snap.phase !== 'recording') {
+      aiChatProgressEl.style.display = 'flex';
+      aiChatProgressLabel.textContent =
+        snap.phase === 'transcribing'
+          ? '正在转写语音...'
+          : snap.phase === 'thinking'
+            ? '小帮正在思考回复...'
+            : `正在通过小车朗读（第 ${Math.max(1, snap.spokenSegments)} 段）`;
+      aiChatProgressPreview.textContent = snap.currentSpeechPreview;
+    } else {
+      aiChatProgressEl.style.display = 'none';
+      aiChatProgressPreview.textContent = '';
+    }
+
+    // Hold-to-talk button label & touch-action mode
+    const micSupported = voiceRecorder.isSupported;
+    const holdTalkReady = ready && asrReady && micSupported;
+    btnAiHoldTalk.classList.toggle('hold-active', holdTalkReady || snap.phase === 'recording');
+    if (snap.phase === 'recording') {
+      const sec = (recordElapsedMs / 1000).toFixed(1);
+      btnAiHoldTalk.textContent = `🔴 正在录音 ${sec}s / ${MAX_RECORD_DURATION_MS / 1000}s（松开发送）`;
+      btnAiHoldTalk.classList.add('recording');
+    } else if (!ready) {
+      btnAiHoldTalk.textContent = '🎙️ 按住说话（请先配置 AI Key）';
+      btnAiHoldTalk.classList.remove('recording');
+    } else if (!micSupported) {
+      btnAiHoldTalk.textContent = '⌨️ 当前为 HTTP 桥接/无麦环境（点此用输入框或输入法语音）';
+      btnAiHoldTalk.classList.remove('recording');
+    } else if (!asrReady) {
+      btnAiHoldTalk.textContent = '⌨️ 仅文本模式（点此用输入法语音）';
+      btnAiHoldTalk.classList.remove('recording');
+    } else {
+      btnAiHoldTalk.textContent = '🎙️ 按住说话（最长 30 秒，松开发送）';
+      btnAiHoldTalk.classList.remove('recording');
+    }
+
+    // Chat bubbles
+    if (snap.messages.length === 0) {
+      const persona = getAiPersona(snap.personaId);
+      aiChatLogEl.innerHTML = `<div class="ai-chat-empty">按住下方按钮说话，或在底部输入框提问，${escapeHtml(persona.icon)} ${escapeHtml(persona.name)}会立刻通过小帮 R1 回答你！</div>`;
+    } else {
+      aiChatLogEl.innerHTML = snap.messages
+        .map((m) => {
+          if (m.role === 'user') {
+            return `<div class="ai-bubble user"><div class="ai-bubble-meta">我</div>${escapeHtml(m.text)}</div>`;
+          }
+          const bubblePersona = getAiPersona(m.personaId ?? snap.personaId);
+          const faceObj = m.moodFace ? PRESET_FACES.find((f) => f.id === m.moodFace) : null;
+          const moodBadge = faceObj ? ` ${faceObj.icon}` : '';
+          const body = m.text ? escapeHtml(m.text) : m.streaming ? '正在思考...' : '';
+          return `<div class="ai-bubble assistant"><div class="ai-bubble-meta">${escapeHtml(bubblePersona.icon)} ${escapeHtml(bubblePersona.name)}${moodBadge}</div>${body}</div>`;
+        })
+        .join('');
+      aiChatLogEl.scrollTop = aiChatLogEl.scrollHeight;
+    }
+
+    btnAiSend.disabled = snap.phase === 'recording';
+  }
+
+  function updateRecordingTickUI(ms: number) {
+    recordElapsedMs = ms;
+    const sec = (ms / 1000).toFixed(1);
+    aiChatPhaseBadge.textContent = `录音中 ${sec}s`;
+    aiChatPhaseBadge.className = 'ai-status-pill err';
+    btnAiHoldTalk.textContent = `🔴 正在录音 ${sec}s / ${MAX_RECORD_DURATION_MS / 1000}s（松开发送）`;
+  }
+
+  aiChat.onChange((snap) => renderAiChatUI(snap));
+
+  function openAiConfigDrawer() {
+    aiFlowEpoch++;
+    drawerBackdrop.classList.remove('open');
+    stopAllMusic();
+    const wasRunning = runner.isRunning;
+    const wasDriving = controller.isDriving;
+    if (wasRunning) {
+      runner.abort({ stopRobot: false, emitEstop: false });
+      syncSeqButtons();
+    }
+    resetDriveControl();
+    if (wasDriving || wasRunning) {
+      void controller.ensureStopped(true).catch(() => {});
+    }
+    stopAiChat({ sendResetIfSafe: true });
+    stopLongTts({ sendResetIfSafe: true });
+    aiCfgProvider.value = aiConfig.provider;
+    aiCfgBaseUrl.value = aiConfig.baseUrl;
+    aiCfgApiKey.value = aiConfig.apiKey;
+    aiCfgApiKey.type = 'password';
+    btnAiKeyToggle.textContent = '👁️';
+    aiCfgModel.value = aiConfig.model;
+    aiCfgAsrModel.value = aiConfig.asrModel;
+    aiCfgWiggle.checked = aiConfig.wiggleOnSpeak;
+    aiCfgProviderHint.textContent = getProviderPreset(aiConfig.provider).hint;
+    aiCfgTestResult.textContent = '';
+    aiConfigBackdrop.classList.add('open');
+  }
+
+  function closeAiConfigDrawer() {
+    if (aiCfgTestAbort) {
+      aiCfgTestAbort.abort();
+      aiCfgTestAbort = null;
+    }
+    aiCfgApiKey.type = 'password';
+    aiCfgApiKey.value = '';
+    btnAiKeyToggle.textContent = '👁️';
+    btnAiCfgTest.disabled = false;
+    btnAiCfgTest.textContent = '🔌 测试连通';
+    aiConfigBackdrop.classList.remove('open');
+  }
+
+  function readDraftAiConfig(): AiByokConfig {
+    const provider = aiCfgProvider.value as AiProviderId;
+    const preset = getProviderPreset(provider);
+    const asrModel = aiCfgAsrModel.value.trim();
+    const asrMode = !asrModel
+      ? 'none'
+      : provider === 'dashscope'
+        ? 'chat_audio'
+        : preset.asrMode === 'none'
+          ? 'transcriptions'
+          : preset.asrMode;
+    return {
+      provider,
+      baseUrl: aiCfgBaseUrl.value.trim().replace(/\/+$/, ''),
+      apiKey: aiCfgApiKey.value.trim(),
+      model: aiCfgModel.value.trim(),
+      asrModel,
+      asrMode,
+      wiggleOnSpeak: aiCfgWiggle.checked,
+    };
+  }
+
+  function isCrossOriginReusedSavedKey(draftKey: string, nextValidUrl: string): boolean {
+    if (!draftKey || !aiConfig.apiKey || draftKey !== aiConfig.apiKey || !aiConfig.baseUrl) {
+      return false;
+    }
+    try {
+      const oldOrigin = new URL(aiConfig.baseUrl).origin;
+      const newOrigin = new URL(nextValidUrl).origin;
+      return oldOrigin !== newOrigin;
+    } catch {
+      return false;
+    }
+  }
+
+  aiCfgProvider.addEventListener('change', () => {
+    if (aiCfgTestAbort) {
+      aiCfgTestAbort.abort();
+      aiCfgTestAbort = null;
+      btnAiCfgTest.disabled = false;
+      btnAiCfgTest.textContent = '🔌 测试连通';
+    }
+    const nextProvider = aiCfgProvider.value as AiProviderId;
+    const preset = getProviderPreset(nextProvider);
+    aiCfgProviderHint.textContent = preset.hint;
+    if (nextProvider !== aiConfig.provider) {
+      // Never carry a masked API Key from one provider to another!
+      aiCfgApiKey.value = '';
+      aiCfgApiKey.type = 'password';
+      btnAiKeyToggle.textContent = '👁️';
+    } else {
+      aiCfgApiKey.value = aiConfig.apiKey;
+      aiCfgApiKey.type = 'password';
+      btnAiKeyToggle.textContent = '👁️';
+    }
+    if (preset.id !== 'custom') {
+      aiCfgBaseUrl.value = preset.baseUrl;
+      aiCfgModel.value = preset.defaultModel;
+      aiCfgAsrModel.value = preset.defaultAsrModel;
+    } else if (aiConfig.provider !== 'custom') {
+      aiCfgBaseUrl.value = '';
+      aiCfgModel.value = '';
+      aiCfgAsrModel.value = '';
+    } else {
+      aiCfgBaseUrl.value = aiConfig.baseUrl;
+      aiCfgModel.value = aiConfig.model;
+      aiCfgAsrModel.value = aiConfig.asrModel;
+    }
+    aiCfgTestResult.textContent = '';
+  });
+
+  btnAiKeyToggle.addEventListener('click', () => {
+    const isHidden = aiCfgApiKey.type === 'password';
+    aiCfgApiKey.type = isHidden ? 'text' : 'password';
+    btnAiKeyToggle.textContent = isHidden ? '🙈' : '👁️';
+  });
+
+  btnAiCfgSave.addEventListener('click', () => {
+    const draft = readDraftAiConfig();
+    const urlCheck = validateAiBaseUrl(draft.baseUrl);
+    if (!urlCheck.ok) {
+      showToast(urlCheck.error, true);
+      return;
+    }
+    if (!draft.apiKey) {
+      showToast('请填写 API Key', true);
+      return;
+    }
+    if (isCrossOriginReusedSavedKey(draft.apiKey, urlCheck.url)) {
+      showToast('检测到接口域名已变更，请重新填写新接口对应的 API Key（防止旧密钥外发）', true);
+      aiCfgApiKey.value = '';
+      aiCfgApiKey.focus();
+      return;
+    }
+    if (!draft.model) {
+      showToast('请填写对话模型名称', true);
+      return;
+    }
+    aiConfig = { ...draft, baseUrl: urlCheck.url };
+    const saved = saveAiByokConfig(aiConfig);
+    renderAiChatUI();
+    renderConnectionState();
+    closeAiConfigDrawer();
+    if (saved) {
+      showToast('AI 配置已保存在本机');
+    } else {
+      showToast('配置仅本次会话生效（本机存储受限，刷新后需重填）', true);
+    }
+  });
+
+  btnAiCfgTest.addEventListener('click', async () => {
+    const draft = readDraftAiConfig();
+    const urlCheck = validateAiBaseUrl(draft.baseUrl);
+    if (!urlCheck.ok) {
+      aiCfgTestResult.textContent = `❌ ${urlCheck.error}`;
+      return;
+    }
+    if (!draft.apiKey || !draft.model) {
+      aiCfgTestResult.textContent = '❌ 请先填写 API Key 和对话模型';
+      return;
+    }
+    if (isCrossOriginReusedSavedKey(draft.apiKey, urlCheck.url)) {
+      aiCfgTestResult.textContent = '❌ 接口域名已变更，请先替换为新接口的 API Key 再测试';
+      aiCfgApiKey.value = '';
+      aiCfgApiKey.focus();
+      return;
+    }
+    if (aiCfgTestAbort) aiCfgTestAbort.abort();
+    const ctrl = new AbortController();
+    aiCfgTestAbort = ctrl;
+    btnAiCfgTest.disabled = true;
+    btnAiCfgTest.textContent = '⏳ 测试中...';
+    aiCfgTestResult.textContent = '正在直连模型接口测试...';
+    try {
+      const res = await testAiConnection({ ...draft, baseUrl: urlCheck.url }, { signal: ctrl.signal });
+      aiCfgTestResult.textContent = `✅ 连接成功（${res.latencyMs}ms，回复：${res.replyPreview}）`;
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      const safeMsg = redactSecret(err instanceof Error ? err.message : String(err), draft.apiKey);
+      aiCfgTestResult.textContent = `❌ ${safeMsg}`;
+    } finally {
+      if (aiCfgTestAbort === ctrl) {
+        aiCfgTestAbort = null;
+        btnAiCfgTest.disabled = false;
+        btnAiCfgTest.textContent = '🔌 测试连通';
+      }
+    }
+  });
+
+  btnAiCfgClear.addEventListener('click', () => {
+    if (aiCfgTestAbort) {
+      aiCfgTestAbort.abort();
+      aiCfgTestAbort = null;
+      btnAiCfgTest.disabled = false;
+      btnAiCfgTest.textContent = '🔌 测试连通';
+    }
+    clearAiByokConfig();
+    aiConfig = createDefaultAiConfig('dashscope');
+    aiCfgProvider.value = aiConfig.provider;
+    aiCfgBaseUrl.value = aiConfig.baseUrl;
+    aiCfgApiKey.value = '';
+    aiCfgApiKey.type = 'password';
+    btnAiKeyToggle.textContent = '👁️';
+    aiCfgModel.value = aiConfig.model;
+    aiCfgAsrModel.value = aiConfig.asrModel;
+    aiCfgWiggle.checked = false;
+    aiCfgProviderHint.textContent = getProviderPreset(aiConfig.provider).hint;
+    aiCfgTestResult.textContent = '已清除本机保存的 AI 配置与 API Key';
+    renderAiChatUI();
+    renderConnectionState();
+    showToast('已清除本机 AI 配置');
+  });
+
+  document.getElementById('btn-ai-config')!.addEventListener('click', openAiConfigDrawer);
+  document.getElementById('btn-ai-quick-setup')!.addEventListener('click', openAiConfigDrawer);
+  document.getElementById('btn-close-ai-config')!.addEventListener('click', closeAiConfigDrawer);
+  aiConfigBackdrop.addEventListener('click', (e) => {
+    if (e.target === aiConfigBackdrop) closeAiConfigDrawer();
+  });
+
+  document.getElementById('btn-ai-clear')!.addEventListener('click', () => {
+    holdTalkGen++;
+    voiceRecorder.cancel();
+    resetHoldTalkButton();
+    aiChat.clearHistory(aiHardware);
+    showToast('已清空 AI 对话历史');
+  });
+
+  btnAiStop.addEventListener('click', () => {
+    if (stopAiChat({ sendResetIfSafe: true })) {
+      showToast('已停止 AI 对话与播报');
+    }
+  });
+
+  async function submitAiText(raw: string) {
+    const text = raw.trim();
+    if (!text) return;
+    if (!isAiConfigReady(aiConfig)) {
+      showToast('请先配置 AI Key', true);
+      openAiConfigDrawer();
+      return;
+    }
+    aiTextInput.value = '';
+    aiFlowEpoch++;
+    holdTalkGen++;
+    voiceRecorder.cancel();
+    resetHoldTalkButton();
+    stopAllMusic();
+    const wasSeqRunning = runner.isRunning;
+    if (wasSeqRunning) {
+      runner.abort({ stopRobot: false, emitEstop: false });
+      syncSeqButtons();
+    }
+    if (wasSeqRunning || controller.isDriving) {
+      resetDriveControl();
+      if (controller.state === 'connected') {
+        void controller.ensureStopped(true).catch(() => {});
+      }
+    }
+    stopLongTts({ sendResetIfSafe: true });
+    try {
+      await aiChat.sendText(text, aiConfig, aiHardware);
+    } catch (err) {
+      const safeMsg = redactSecret(err instanceof Error ? err.message : String(err), aiConfig.apiKey);
+      showToast(safeMsg, true);
+    }
+  }
+
+  btnAiSend.addEventListener('click', () => {
+    const txt = aiTextInput.value.trim();
+    if (!txt) {
+      showToast('请输入想问小帮 R1 的问题');
+      return;
+    }
+    void submitAiText(txt);
+  });
+
+  aiTextInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      const txt = aiTextInput.value.trim();
+      if (!txt) return;
+      void submitAiText(txt);
+    }
+  });
+
+  async function submitRecordedBlob(blob: Blob, expectedHoldGen: number, expectedChatEpoch: number) {
+    if (expectedHoldGen !== holdTalkGen || aiChat.currentEpoch !== expectedChatEpoch) {
+      return;
+    }
+    try {
+      await aiChat.sendVoiceBlob(blob, aiConfig, aiHardware);
+    } catch (err) {
+      const safeMsg = redactSecret(err instanceof Error ? err.message : String(err), aiConfig.apiKey);
+      showToast(safeMsg, true);
+    }
+  }
+
+  btnAiHoldTalk.addEventListener('contextmenu', (e) => e.preventDefault());
+  btnAiHoldTalk.addEventListener('click', () => {
+    if (!isAiConfigReady(aiConfig)) {
+      showToast('请先配置 AI Key 再使用按住说话', true);
+      openAiConfigDrawer();
+      return;
+    }
+    if (!voiceRecorder.isSupported) {
+      showToast('当前环境不支持网页麦克风（如 HTTP 桥接），请点底部输入框使用系统输入法语音');
+      aiTextInput.focus();
+      return;
+    }
+    if (!canUseVoiceAsr(aiConfig)) {
+      showToast('当前服务商不含语音转写，请直接点底部输入框用系统输入法语音输入');
+      aiTextInput.focus();
+      return;
+    }
+  });
+  btnAiHoldTalk.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) {
+      return;
+    }
+    if (!isAiConfigReady(aiConfig) || !voiceRecorder.isSupported || !canUseVoiceAsr(aiConfig)) {
+      return;
+    }
+    e.preventDefault();
+    if (holdTalkPointerId !== null) return;
+
+    aiFlowEpoch++;
+    stopAllMusic();
+    const wasSeqRunning = runner.isRunning;
+    if (wasSeqRunning) {
+      runner.abort({ stopRobot: false, emitEstop: false });
+      syncSeqButtons();
+    }
+    if (wasSeqRunning || controller.isDriving) {
+      resetDriveControl();
+      if (controller.state === 'connected') {
+        void controller.ensureStopped(true).catch(() => {});
+      }
+    }
+    stopLongTts({ sendResetIfSafe: true });
+
+    const myHoldGen = ++holdTalkGen;
+    holdTalkPointerId = e.pointerId;
+    recordElapsedMs = 0;
+    try {
+      btnAiHoldTalk.setPointerCapture(e.pointerId);
+    } catch {}
+    aiChat.setRecordingState(true, aiHardware);
+    const myChatEpoch = aiChat.currentEpoch;
+
+    void voiceRecorder
+      .start({
+        onTick: (ms) => {
+          if (myHoldGen !== holdTalkGen || aiChat.currentEpoch !== myChatEpoch) return;
+          updateRecordingTickUI(ms);
+        },
+        onAutoStop: (res) => {
+          if (myHoldGen !== holdTalkGen || aiChat.currentEpoch !== myChatEpoch) return;
+          resetHoldTalkButton();
+          aiChat.setRecordingState(false);
+          if (res?.blob) {
+            showToast('已达 30 秒录音上限，自动发送识别');
+            void submitRecordedBlob(res.blob, myHoldGen, myChatEpoch);
+          } else if (voiceRecorder.lastStopReason === 'empty') {
+            showToast('未录到有效声音，请检查麦克风后重试', true);
+          } else if (voiceRecorder.lastStopReason === 'error' || voiceRecorder.lastStopReason === 'timeout') {
+            showToast('录音未能正常结束，请重试', true);
+          }
+        },
+        onError: (err) => {
+          if (myHoldGen !== holdTalkGen) return;
+          holdTalkGen++;
+          resetHoldTalkButton();
+          if (aiChat.currentEpoch === myChatEpoch) {
+            aiChat.setRecordingState(false);
+          }
+          showToast(redactSecret(err.message, aiConfig.apiKey), true);
+        },
+      })
+      .catch((err) => {
+        if (myHoldGen !== holdTalkGen) return;
+        resetHoldTalkButton();
+        if (aiChat.currentEpoch === myChatEpoch) {
+          aiChat.setRecordingState(false);
+        }
+        const safeMsg = redactSecret(err instanceof Error ? err.message : String(err), aiConfig.apiKey);
+        showToast(safeMsg, true);
+      });
+  });
+
+  const finishHoldTalk = async (e: PointerEvent, cancelled: boolean) => {
+    if (holdTalkPointerId !== e.pointerId) return;
+    e.preventDefault();
+    const myHoldGen = holdTalkGen;
+    const myChatEpoch = aiChat.currentEpoch;
+    resetHoldTalkButton();
+    if (cancelled) {
+      holdTalkGen++;
+      voiceRecorder.cancel();
+      if (aiChat.currentEpoch === myChatEpoch) {
+        aiChat.setRecordingState(false);
+      }
+      return;
+    }
+    const recorded = await voiceRecorder.stop();
+    if (myHoldGen !== holdTalkGen || aiChat.currentEpoch !== myChatEpoch) {
+      return;
+    }
+    aiChat.setRecordingState(false);
+    if (!recorded?.blob) {
+      if (voiceRecorder.lastStopReason === 'not_started') {
+        showToast('请授予麦克风权限后再按住说话');
+      } else if (voiceRecorder.lastStopReason === 'too_short') {
+        showToast('说话时间太短，请按住说话再松手');
+      } else if (voiceRecorder.lastStopReason === 'error' || voiceRecorder.lastStopReason === 'timeout') {
+        showToast('录音未能正常结束，请重试', true);
+      }
+      return;
+    }
+    void submitRecordedBlob(recorded.blob, myHoldGen, myChatEpoch);
+  };
+
+  btnAiHoldTalk.addEventListener('pointerup', (e) => void finishHoldTalk(e, false));
+  btnAiHoldTalk.addEventListener('pointercancel', (e) => void finishHoldTalk(e, true));
+  btnAiHoldTalk.addEventListener('lostpointercapture', (e) => {
+    if (holdTalkPointerId === e.pointerId && voiceRecorder.isRecording) {
+      void finishHoldTalk(e, true);
+    }
+  });
+
+  // Collapsible Native Hardware AI Helper (0x40 -> 0x49 -> 0x48 -> 0x42 + role; physical button still required)
   const AI_ROLE_IDS = [0, 1, 2, 3, 4, 5] as const;
+
+  const nativeAiDetails = document.getElementById('native-ai-details') as HTMLDetailsElement;
 
   function syncAiControls() {
     btnAiChat.disabled = aiBusy;
@@ -1015,24 +1831,26 @@ async function bootstrap() {
     btnAiExit.disabled = aiBusy;
     btnRunSeq.disabled = runner.isRunning || aiBusy || seqSteps.length === 0;
     if (aiBusy) {
-      btnAiChat.textContent = '⏳ 正在唤起 AI 对话...';
-    } else if (aiTurnCount > 0) {
-      btnAiChat.textContent = `🎙️ 继续下一句（角色 ${aiRoleId}）`;
+      btnAiChat.textContent = '⏳ 正在发送官方序列...';
     } else {
-      btnAiChat.textContent = `🎙️ 开始 AI 对话（角色 ${aiRoleId}）`;
+      btnAiChat.textContent = `🚀 一键预设官方角色 ${aiRoleId} (0x40→0x49→0x48→0x42)`;
     }
     aiStatusBadge.textContent =
       aiTurnCount > 0
-        ? `已唤起 ${aiTurnCount} 轮`
+        ? `已预置角色 ${aiRoleId}`
         : aiUnlockedThisConn
-          ? '已解锁 AI'
-          : '待唤起';
+          ? '已解锁 0x48'
+          : nativeAiDetails.open
+            ? '收起'
+            : '展开';
   }
+
+  nativeAiDetails.addEventListener('toggle', () => syncAiControls());
 
   function renderAiRoleChips() {
     aiRoleChipsEl.innerHTML = AI_ROLE_IDS.map(
       (id) =>
-        `<button class="chip ${id === aiRoleId ? 'active' : ''}" data-ai-role="${id}">角色 ${id}</button>`
+        `<button class="chip ${id === aiRoleId ? 'active' : ''}" data-ai-role="${id}">角色 ${id}${id === 1 ? '（官方默认）' : ''}</button>`
     ).join('');
     aiRoleChipsEl.querySelectorAll<HTMLButtonElement>('[data-ai-role]').forEach((b) => {
       b.addEventListener('click', () => {
@@ -1053,6 +1871,7 @@ async function bootstrap() {
     if (aiBusy) return;
     const myAiEpoch = ++aiFlowEpoch;
     const wasSeqRunning = runner.isRunning;
+    stopAiChat();
     stopLongTts();
     stopAllMusic();
     resetDriveControl();
@@ -1064,20 +1883,25 @@ async function bootstrap() {
     syncAiControls();
     try {
       const forceStop = controller.isDriving || wasSeqRunning;
-      if (!aiUnlockedThisConn) {
-        await controller.unlockAi(forceStop);
-        if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
-        await new Promise<void>((res) => setTimeout(res, 150));
-        if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
-        aiUnlockedThisConn = true;
-        await controller.openAiChat(aiRoleId, false);
-      } else {
-        await controller.openAiChat(aiRoleId, forceStop);
-      }
+      const waitStep = () => new Promise<void>((res) => setTimeout(res, 120));
+      await controller.resetRobot(forceStop);
+      if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+      await waitStep();
+      if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+      await controller.startR1(false);
+      if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+      await waitStep();
+      if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+      await controller.unlockAi(false);
+      if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+      aiUnlockedThisConn = true;
+      await waitStep();
+      if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
+      await controller.openAiChat(aiRoleId, false);
       if (myAiEpoch !== aiFlowEpoch || controller.state !== 'connected') return;
       aiTurnCount++;
-      aiChatHint.textContent = `已远程唤起小帮 R1 收音（角色 ${aiRoleId}）—— 请直接对着小车说话！听完回答后再点上方按钮继续下一句。`;
-      showToast(`已开启小车 AI 对话（角色 ${aiRoleId}）`);
+      aiChatHint.textContent = `已按官方顺序发送 0x40→0x49→0x48→0x42（角色 ${aiRoleId}）。请查看上方 FF02 回包状态，并短按小帮 R1 机身实体 AI 键开始原生对话。`;
+      showToast(`已预置官方角色 ${aiRoleId}，请按机身 AI 键开麦`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -1094,6 +1918,7 @@ async function bootstrap() {
     if (aiBusy) return;
     const myAiEpoch = ++aiFlowEpoch;
     const wasSeqRunning = runner.isRunning;
+    stopAiChat();
     stopLongTts();
     stopAllMusic();
     resetDriveControl();
@@ -1123,6 +1948,7 @@ async function bootstrap() {
     }
     if (aiBusy) return;
     aiFlowEpoch++;
+    stopAiChat();
     stopLongTts();
     stopAllMusic();
     resetDriveControl();
@@ -1137,8 +1963,8 @@ async function bootstrap() {
       aiUnlockedThisConn = false;
       aiTurnCount = 0;
       aiChatHint.textContent =
-        '已退出对话并复位小车。点上方「开始 AI 对话」可随时再次远程唤起收音。';
-      showToast('已退出 AI 对话并复位小车');
+        '已复位小车 (0x40)。如需使用原生机身 AI，可点上方按钮重新预设角色后再按机身实体键。';
+      showToast('已复位小车 (0x40)');
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -1202,6 +2028,7 @@ async function bootstrap() {
       return;
     }
     aiFlowEpoch++;
+    stopAiChat();
     let totalSegments = 0;
     try {
       const result = await longTts.play(
@@ -2105,6 +2932,7 @@ async function bootstrap() {
       return;
     }
     aiFlowEpoch++;
+    stopAiChat();
     stopLongTts();
     const myRunGen = ++seqRunGen;
     // Synchronously unlock & start AudioContext inside user click gesture (Android WebView autoplay requirement)
@@ -2198,6 +3026,8 @@ async function bootstrap() {
       return;
     }
     if (pulseBusy) return;
+    stopAiChat();
+    stopLongTts();
     stopAllMusic();
     if (runner.isRunning) {
       runner.abort({ stopRobot: false, emitEstop: false });
@@ -2225,6 +3055,7 @@ async function bootstrap() {
       return;
     }
     aiFlowEpoch++;
+    stopAiChat();
     stopLongTts();
     stopAllMusic();
     resetDriveControl();
@@ -2264,6 +3095,8 @@ async function bootstrap() {
   const switchNativeDevice = async (opts: { acceptAllDevices?: boolean }) => {
     if (controller.state === 'connecting' || controller.isDisconnecting) return;
     drawerBackdrop.classList.remove('open');
+    closeAiConfigDrawer();
+    stopAiChat();
     stopLongTts();
     stopAllMusic();
     // Stop & safely disconnect old R1 BEFORE picking/switching device so old robot cannot keep moving!
@@ -2300,6 +3133,8 @@ async function bootstrap() {
     }
     // Web Bluetooth: MUST keep synchronous user gesture chain into requestDevice()
     drawerBackdrop.classList.remove('open');
+    closeAiConfigDrawer();
+    stopAiChat();
     stopLongTts();
     stopAllMusic();
     resetDriveControl();
@@ -2319,7 +3154,7 @@ async function bootstrap() {
 
   document.getElementById('btn-settings')!.addEventListener('click', () => {
     aiFlowEpoch++;
-    stopLongTts();
+    closeAiConfigDrawer();
     stopAllMusic();
     const wasRunning = runner.isRunning;
     const wasDriving = controller.isDriving;
@@ -2331,6 +3166,8 @@ async function bootstrap() {
     if (wasDriving || wasRunning) {
       void controller.ensureStopped(true).catch(() => {});
     }
+    stopAiChat({ sendResetIfSafe: true });
+    stopLongTts({ sendResetIfSafe: true });
     drawerBackdrop.classList.add('open');
   });
   document.getElementById('btn-close-drawer')!.addEventListener('click', () => {
@@ -2345,6 +3182,8 @@ async function bootstrap() {
   renderConnectionState();
   renderDriveControl();
   updateSpeedUI(maxSpeed);
+  renderAiPersonas();
+  renderAiChatUI();
   renderAiRoleChips();
   syncAiControls();
   updateTtsCounter();
