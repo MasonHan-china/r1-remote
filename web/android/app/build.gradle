@@ -23,8 +23,8 @@ android {
         applicationId "io.github.r1remote.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 4
-        versionName project.hasProperty('versionName') ? project.property('versionName').toString() : "1.0.4"
+        versionCode project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 5
+        versionName project.hasProperty('versionName') ? project.property('versionName').toString() : "1.0.5"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'

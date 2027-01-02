@@ -40,8 +40,9 @@
     <!-- Network (kept for optional local WebView bridge assets & BYOK AI HTTPS calls) -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Microphone permission for hands-free App-side AI voice chat (BYOK ASR) -->
+    <!-- Microphone & WebView audio routing permissions for hands-free App-side AI voice chat (BYOK ASR) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <!-- Android <= 11 (API <= 30) legacy BLE & Location permissions -->
     <uses-permission

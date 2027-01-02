@@ -256,13 +256,25 @@ export class VoiceRecorder {
 
     let stream: MediaStreamLike | null = null;
     try {
-      stream = await this.getUserMediaFn({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      try {
+        stream = await this.getUserMediaFn({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (firstErr) {
+        const errName =
+          firstErr instanceof DOMException || firstErr instanceof Error ? firstErr.name : '';
+        const shouldFallback =
+          errName === 'NotReadableError' || errName === 'OverconstrainedError';
+        if (!shouldFallback || myGen !== this.sessionGen) {
+          throw firstErr;
+        }
+        // Fallback to plain `{ audio: true }` for domestic Android ROM compatibility
+        stream = await this.getUserMediaFn({ audio: true });
+      }
 
       // If cancel() or another start() happened while waiting for permission prompt,
       // IMMEDIATELY release the late-arriving microphone tracks!
@@ -377,9 +389,13 @@ export class VoiceRecorder {
           } catch {}
         }
       }
-      if (myGen === this.sessionGen) {
-        this.cleanupTracksAndTimers();
+      // If cancel()/stop() or a newer start() already invalidated this session while
+      // awaiting getUserMedia, silently return (matching late-resolve behavior above)
+      // instead of leaking a stale error or clobbering the newer session.
+      if (myGen !== this.sessionGen) {
+        return;
       }
+      this.cleanupTracksAndTimers();
       if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
         throw new Error('未获得麦克风权限，请在系统设置中允许录音或改用底部输入框');
       }

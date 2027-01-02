@@ -48,8 +48,15 @@ async function readSafeErrorDetail(resp: Response, apiKey: string): Promise<stri
   try {
     const text = await resp.text();
     try {
-      const parsed = JSON.parse(text) as { error?: { message?: string }; message?: string };
-      detail = parsed?.error?.message || parsed?.message || text;
+      const parsed = JSON.parse(text) as { error?: { message?: unknown }; message?: unknown };
+      const errMsg = parsed?.error?.message;
+      const topMsg = parsed?.message;
+      detail =
+        typeof errMsg === 'string'
+          ? errMsg
+          : typeof topMsg === 'string'
+            ? topMsg
+            : text;
     } catch {
       detail = text;
     }
@@ -58,7 +65,7 @@ async function readSafeErrorDetail(resp: Response, apiKey: string): Promise<stri
   }
   const clean = redactSecret(detail.replace(/\s+/g, ' ').trim(), apiKey).slice(0, 140);
   if (resp.status === 401 || resp.status === 403) {
-    return `API Key 认证失败（HTTP ${resp.status}），请检查密钥与模型权限`;
+    return `API Key 认证或权限/额度受限（HTTP ${resp.status}）${clean ? `：${clean}` : '，请检查密钥与模型权限'}`;
   }
   if (resp.status === 429) {
     return `接口请求频率或额度受限（HTTP 429）${clean ? `：${clean}` : ''}`;
@@ -136,6 +143,32 @@ function extractMessageContent(content: unknown): string {
       .join('');
   }
   return '';
+}
+
+function buildProviderChatExtras(config: AiByokConfig): Record<string, unknown> {
+  // Explicitly disable chain-of-thought thinking on presets whose default models
+  // (e.g. DashScope qwen3.8-flash, DeepSeek deepseek-flash) enable thinking by default,
+  // preventing reasoning_content from exhausting max_tokens or delaying first-sentence TTS.
+  // Skip non-hybrid/legacy models or custom proxies to avoid upstream HTTP 400.
+  const model = config.model.trim().toLowerCase();
+  if (config.provider === 'dashscope') {
+    if (
+      model.startsWith('qwen2') ||
+      model.startsWith('qwq') ||
+      model.includes('thinking') ||
+      model === 'qwen-long'
+    ) {
+      return {};
+    }
+    return { enable_thinking: false };
+  }
+  if (config.provider === 'deepseek') {
+    if (model.includes('reasoner')) {
+      return {};
+    }
+    return { thinking: { type: 'disabled' } };
+  }
+  return {};
 }
 
 export async function transcribeAudio(
@@ -306,6 +339,7 @@ export async function streamChatCompletion(
         stream: true,
         temperature: 0.7,
         max_tokens: opts.maxTokens ?? 420,
+        ...buildProviderChatExtras(config),
       }),
       signal,
     });
@@ -432,6 +466,7 @@ export async function testAiConnection(
         stream: false,
         max_tokens: 16,
         messages: [{ role: 'user', content: '请只回复：连接成功' }],
+        ...buildProviderChatExtras(config),
       }),
       signal,
     });

@@ -30,5 +30,6 @@
 ## 已知雷区清单
 - **Web Bluetooth 安全上下文**：安卓 Chrome/Edge 仅在 `https://` 或 `http://localhost` 暴露 `navigator.bluetooth`；局域网明文 `http://192.168.x.x` 只能走 Mac 桥接模式。
 - **安卓浏览器与权限**：国内自带浏览器普遍不支持 Web Bluetooth，直连必须用 **Chrome** 或 **Edge**；安卓 11- 需开定位服务，安卓 12+ 需授「附近设备」权限。
+- **Android WebView 录音权限成对声明**：Android WebView / Chromium `AudioManagerAndroid` 选择音频输入设备时强制要求同时声明 `android.permission.RECORD_AUDIO` 与 `android.permission.MODIFY_AUDIO_SETTINGS`；缺少后者会在真机触发 `Could not start audio source`（`Unable to select communication device!`），且在 CI Manifest 校验中双权限均不可缺省。
 - **BLE 单连接独占**：R1 被手机/平板/Mac/官方 App 任一端连上即停止广播，需提供一键「断开释放蓝牙」，桥接端全部 WS 断开 60s 后自动释放 `BleakClient`。
 - **硬件实测结论与待校对项**：真机实测确认 `0x47` 15×8 点阵为 **高位在上（MSB-top：`bit 7 = 顶行`、`bit 0 = 底行`）**，已设为默认编码；`0x41` 左右轮极性、`0x47` 水平方向、`0x46` 中文滚动字库仍在 Gate 3 真机实测核对，前端设置抽屉保留反转校准与微动测试按钮。

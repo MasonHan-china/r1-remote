@@ -68,6 +68,8 @@ describe('AI BYOK config, redaction, and presets', () => {
     expect(AI_PERSONAS.length).toBe(5);
     const cfg = createDefaultAiConfig('dashscope');
     expect(cfg.apiKey).toBe('');
+    expect(cfg.model).toBe('qwen3.8-flash');
+    expect(cfg.asrModel).toBe('qwen3-asr-flash');
     expect(cfg.wiggleOnSpeak).toBe(false);
     expect(isAiConfigReady(cfg)).toBe(false);
 
@@ -76,6 +78,7 @@ describe('AI BYOK config, redaction, and presets', () => {
     expect(canUseVoiceAsr(readyDash)).toBe(true);
 
     const readyDeepSeek = { ...createDefaultAiConfig('deepseek'), apiKey: 'test-token-123456' };
+    expect(readyDeepSeek.model).toBe('deepseek-flash');
     expect(isAiConfigReady(readyDeepSeek)).toBe(true);
     expect(canUseVoiceAsr(readyDeepSeek)).toBe(false);
   });
@@ -783,22 +786,117 @@ describe('AI client (ASR, SSE stream, connectivity test, failure branches & secr
     expect(jsonDeltas).toEqual(['非流式回退回复。']);
   });
 
+  it('disables thinking mode for DashScope and DeepSeek chat/test payloads without polluting SiliconFlow, Zhipu, or Custom gateways', async () => {
+    const captureBodies = async (
+      cfg: ReturnType<typeof createDefaultAiConfig>
+    ): Promise<{ streamBody: Record<string, unknown>; testBody: Record<string, unknown> }> => {
+      const seenBodies: Record<string, unknown>[] = [];
+      const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        seenBodies.push(parsed);
+        if (parsed.stream) {
+          return makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"你好！"}}]}\n\n',
+            'data: [DONE]\n\n',
+          ]);
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '连接成功' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      });
+
+      const out = await streamChatCompletion([{ role: 'user', content: 'hi' }], cfg, {
+        fetchImpl: mockFetch as unknown as typeof fetch,
+        onDelta: () => {},
+      });
+      expect(out).toBe('你好！');
+
+      const conn = await testAiConnection(cfg, {
+        fetchImpl: mockFetch as unknown as typeof fetch,
+      });
+      expect(conn.ok).toBe(true);
+      expect(conn.replyPreview).toBe('连接成功');
+      expect(seenBodies.length).toBe(2);
+      return { streamBody: seenBodies[0], testBody: seenBodies[1] };
+    };
+
+    // 1. DashScope (default qwen3.8-flash): sends enable_thinking: false, no DeepSeek thinking object
+    const dsBodies = await captureBodies({
+      ...createDefaultAiConfig('dashscope'),
+      apiKey: 'sk-test-ds-thinking',
+    });
+    expect(dsBodies.streamBody.model).toBe('qwen3.8-flash');
+    expect(dsBodies.streamBody.enable_thinking).toBe(false);
+    expect('thinking' in dsBodies.streamBody).toBe(false);
+    expect(dsBodies.testBody.model).toBe('qwen3.8-flash');
+    expect(dsBodies.testBody.enable_thinking).toBe(false);
+    expect('thinking' in dsBodies.testBody).toBe(false);
+
+    // 2. DeepSeek (default deepseek-flash): sends thinking: { type: 'disabled' }, no enable_thinking
+    const deepseekBodies = await captureBodies({
+      ...createDefaultAiConfig('deepseek'),
+      apiKey: 'sk-test-deepseek-thinking',
+    });
+    expect(deepseekBodies.streamBody.model).toBe('deepseek-flash');
+    expect(deepseekBodies.streamBody.thinking).toEqual({ type: 'disabled' });
+    expect('enable_thinking' in deepseekBodies.streamBody).toBe(false);
+    expect(deepseekBodies.testBody.model).toBe('deepseek-flash');
+    expect(deepseekBodies.testBody.thinking).toEqual({ type: 'disabled' });
+    expect('enable_thinking' in deepseekBodies.testBody).toBe(false);
+
+    // 3. SiliconFlow, Zhipu, and Custom gateways MUST NOT receive vendor-private thinking fields
+    for (const cfg of [
+      { ...createDefaultAiConfig('siliconflow'), apiKey: 'sk-test-sf-clean' },
+      { ...createDefaultAiConfig('zhipu'), apiKey: 'sk-test-zhipu-clean' },
+      {
+        ...createDefaultAiConfig('custom'),
+        baseUrl: 'https://gateway.example.com/v1',
+        model: 'gpt-4o-mini',
+        apiKey: 'sk-test-custom-clean',
+      },
+    ]) {
+      const bodies = await captureBodies(cfg);
+      for (const body of [bodies.streamBody, bodies.testBody]) {
+        expect('enable_thinking' in body).toBe(false);
+        expect('thinking' in body).toBe(false);
+      }
+    }
+  });
+
   it('handles 401/403/429/500 redaction, SSE stream-embedded error, timeoutMs, AbortSignal, empty ASR, and asrMode=none', async () => {
     const dsCfg = { ...createDefaultAiConfig('dashscope'), apiKey: 'sk-test-ds-888888' };
 
-    // 401 & 403 auth mapping
+    // 401 & 403 auth/quota mapping preserves redacted upstream detail while never leaking API key
     const fetch401 = vi.fn(async () => new Response('invalid sk-test-ds-888888', { status: 401 }));
     await expect(
       testAiConnection(dsCfg, { fetchImpl: fetch401 as unknown as typeof fetch })
-    ).rejects.toThrow(/认证失败（HTTP 401）/);
+    ).rejects.toThrow(/认证或权限\/额度受限（HTTP 401）：invalid \[REDACTED\]/);
+    await expect(
+      testAiConnection(dsCfg, { fetchImpl: fetch401 as unknown as typeof fetch })
+    ).rejects.not.toThrow(/sk-test-ds-888888/);
 
-    const fetch403 = vi.fn(async () => new Response('forbidden', { status: 403 }));
+    const fetch403 = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            error: { message: 'Free quota exhausted for sk-test-ds-888888' },
+          }),
+          { status: 403 }
+        )
+    );
     await expect(
       streamChatCompletion([{ role: 'user', content: 'hi' }], dsCfg, {
         fetchImpl: fetch403 as unknown as typeof fetch,
         onDelta: () => {},
       })
-    ).rejects.toThrow(/认证失败（HTTP 403）/);
+    ).rejects.toThrow(/认证或权限\/额度受限（HTTP 403）：Free quota exhausted for \[REDACTED\]/);
+    await expect(
+      streamChatCompletion([{ role: 'user', content: 'hi' }], dsCfg, {
+        fetchImpl: fetch403 as unknown as typeof fetch,
+        onDelta: () => {},
+      })
+    ).rejects.not.toThrow(/sk-test-ds-888888/);
 
     // 429 rate limit mapping
     const fetch429 = vi.fn(
@@ -1435,6 +1533,134 @@ describe('AiVoiceChatController fast first-sentence TTS, mood sync, wiggle safet
     expect(onRecErr).toHaveBeenCalledTimes(1);
     expect(errTrackStop).toHaveBeenCalledTimes(1);
     expect(errRec.isRecording).toBe(false);
+
+    // 4g. VoiceRecorder falls back to plain `{ audio: true }` on NotReadableError / OverconstrainedError
+    const expectedPrimaryConstraints: MediaStreamConstraints = {
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    };
+    const fallbackTrackStop = vi.fn();
+    const gumConstraints: MediaStreamConstraints[] = [];
+    const fallbackGum = vi.fn(async (constraints: MediaStreamConstraints) => {
+      gumConstraints.push(constraints);
+      if (gumConstraints.length === 1) {
+        throw new DOMException('Could not start audio source', 'NotReadableError');
+      }
+      return { getTracks: () => [{ stop: fallbackTrackStop }] };
+    });
+    const fallbackRec = new VoiceRecorder({
+      getUserMedia: fallbackGum,
+      MediaRecorderCtor: ErroringMediaRecorder,
+    });
+    await fallbackRec.start();
+    expect(fallbackRec.isRecording).toBe(true);
+    expect(gumConstraints).toEqual([expectedPrimaryConstraints, { audio: true }]);
+    fallbackRec.cancel();
+    expect(fallbackTrackStop).toHaveBeenCalledTimes(1);
+    expect(fallbackRec.isRecording).toBe(false);
+
+    // When fallback `{ audio: true }` ALSO fails (e.g. OverconstrainedError -> NotReadableError), state resets cleanly
+    const alwaysFailConstraints: MediaStreamConstraints[] = [];
+    const alwaysFailGum = vi.fn(async (constraints: MediaStreamConstraints) => {
+      alwaysFailConstraints.push(constraints);
+      throw new DOMException('overconstrained', 'OverconstrainedError');
+    });
+    const failFallbackRec = new VoiceRecorder({
+      getUserMedia: alwaysFailGum,
+      MediaRecorderCtor: ErroringMediaRecorder,
+    });
+    await expect(failFallbackRec.start()).rejects.toThrow(/overconstrained/);
+    expect(alwaysFailGum).toHaveBeenCalledTimes(2);
+    expect(alwaysFailConstraints).toEqual([expectedPrimaryConstraints, { audio: true }]);
+    expect(failFallbackRec.isRecording).toBe(false);
+
+    // Non-fallback permission denial (NotAllowedError) does NOT retry getUserMedia
+    const deniedGum = vi.fn(async () => {
+      throw new DOMException('Permission denied', 'NotAllowedError');
+    });
+    const deniedRec = new VoiceRecorder({
+      getUserMedia: deniedGum,
+      MediaRecorderCtor: ErroringMediaRecorder,
+    });
+    await expect(deniedRec.start()).rejects.toThrow(/未获得麦克风权限/);
+    expect(deniedGum).toHaveBeenCalledTimes(1);
+    expect(deniedRec.isRecording).toBe(false);
+
+    // Race 1: cancel() while 1st getUserMedia is pending, then 1st rejects with NotReadableError
+    // -> MUST NOT trigger 2nd fallback call AND MUST silently resolve (no stale error leak)
+    let rejectFirstPending!: (err: unknown) => void;
+    const cancelOnFirstGum = vi.fn(
+      (_constraints: MediaStreamConstraints) =>
+        new Promise<MediaStreamLike>((_res, rej) => {
+          rejectFirstPending = rej;
+        })
+    );
+    const cancelFirstRec = new VoiceRecorder({
+      getUserMedia: cancelOnFirstGum,
+      MediaRecorderCtor: ErroringMediaRecorder,
+    });
+    const cancelFirstStartP = cancelFirstRec.start();
+    cancelFirstRec.cancel();
+    rejectFirstPending(new DOMException('Could not start audio source', 'NotReadableError'));
+    await expect(cancelFirstStartP).resolves.toBeUndefined();
+    expect(cancelOnFirstGum).toHaveBeenCalledTimes(1);
+    expect(cancelFirstRec.isRecording).toBe(false);
+
+    // Race 1b: stop() while 1st getUserMedia is pending ('not_started'), then 1st rejects with NotReadableError
+    // -> MUST NOT trigger 2nd fallback call AND MUST silently resolve (no dual toast in UI)
+    let rejectStopPending!: (err: unknown) => void;
+    const stopOnFirstGum = vi.fn(
+      (_constraints: MediaStreamConstraints) =>
+        new Promise<MediaStreamLike>((_res, rej) => {
+          rejectStopPending = rej;
+        })
+    );
+    const stopFirstRec = new VoiceRecorder({
+      getUserMedia: stopOnFirstGum,
+      MediaRecorderCtor: ErroringMediaRecorder,
+    });
+    const stopFirstStartP = stopFirstRec.start();
+    expect(await stopFirstRec.stop()).toBeNull();
+    expect(stopFirstRec.lastStopReason).toBe('not_started');
+    rejectStopPending(new DOMException('Could not start audio source', 'NotReadableError'));
+    await expect(stopFirstStartP).resolves.toBeUndefined();
+    expect(stopOnFirstGum).toHaveBeenCalledTimes(1);
+    expect(stopFirstRec.isRecording).toBe(false);
+
+    // Race 2: cancel() while 2nd fallback getUserMedia({ audio: true }) is pending, then 2nd late-resolves
+    // -> MUST immediately stop late-arriving MediaStreamTrack and keep isRecording === false
+    let resolveFallbackPending!: (stream: MediaStreamLike) => void;
+    let fallbackStarted!: () => void;
+    const fallbackStartedP = new Promise<void>((res) => {
+      fallbackStarted = res;
+    });
+    const lateFallbackTrackStop = vi.fn();
+    const cancelOnSecondConstraints: MediaStreamConstraints[] = [];
+    const cancelOnSecondGum = vi.fn((constraints: MediaStreamConstraints) => {
+      cancelOnSecondConstraints.push(constraints);
+      if (cancelOnSecondConstraints.length === 1) {
+        return Promise.reject(new DOMException('Could not start audio source', 'NotReadableError'));
+      }
+      fallbackStarted();
+      return new Promise<MediaStreamLike>((res) => {
+        resolveFallbackPending = res;
+      });
+    });
+    const cancelSecondRec = new VoiceRecorder({
+      getUserMedia: cancelOnSecondGum,
+      MediaRecorderCtor: ErroringMediaRecorder,
+    });
+    const cancelSecondStartP = cancelSecondRec.start();
+    await fallbackStartedP;
+    expect(cancelOnSecondConstraints).toEqual([expectedPrimaryConstraints, { audio: true }]);
+    cancelSecondRec.cancel();
+    resolveFallbackPending({ getTracks: () => [{ stop: lateFallbackTrackStop }] });
+    await expect(cancelSecondStartP).resolves.toBeUndefined();
+    expect(lateFallbackTrackStop).toHaveBeenCalledTimes(1);
+    expect(cancelSecondRec.isRecording).toBe(false);
 
     // 5. hardware.speak failure surfaces error
     const vcTtsFail = new AiVoiceChatController({

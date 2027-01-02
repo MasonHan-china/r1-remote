@@ -632,7 +632,7 @@ async function bootstrap() {
 
           <label class="field-item">
             <span>4. 对话模型（LLM Model）</span>
-            <input class="text-input" id="ai-cfg-model" type="text" placeholder="qwen-plus" autocomplete="off" spellcheck="false" />
+            <input class="text-input" id="ai-cfg-model" type="text" placeholder="qwen3.8-flash" autocomplete="off" spellcheck="false" />
           </label>
 
           <label class="field-item">
@@ -1801,6 +1801,7 @@ async function bootstrap() {
     aiChat.setRecordingState(false);
     if (!recorded?.blob) {
       if (voiceRecorder.lastStopReason === 'not_started') {
+        holdTalkGen++;
         showToast('请授予麦克风权限后再按住说话');
       } else if (voiceRecorder.lastStopReason === 'too_short') {
         showToast('说话时间太短，请按住说话再松手');

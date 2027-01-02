@@ -92,3 +92,15 @@
 - [x] **Gate 2**：全量机器门禁通过（前端 69/69 单测 + `tsc`/`vite build` + `cap sync android` + 桥接 17/17 单测 + `gitleaks` 0 泄露）+ 多轮三视角并行对抗审查全部 Critical/Important 清零并复跑门禁通过
 - [x] **Gate 3**：Orca 内置浏览器手机竖屏 (`390×844`) + 平板横屏 (`1024×768`) 交互验真通过（0 控制台报错、0 横向溢出，角色选择/BYOK 掩码配置与连通测试/SSE 流式回复去标签/停播打断/折叠原生辅助区均已实测截图验证），待真机安装 UAT
 - [ ] **Gate 4**：待用户批准合并 `main` 与推送发布
+
+---
+
+## 7. `1.0.5` 真机热修复记录（Xiaomi Pad 7 实测 `logcat` 闭环）
+
+- **根因**：真机实测 `1.0.4` 点击「按住说话」报 `Could not start audio source`，ADB `logcat` 确认 `RECORD_AUDIO` 已授权但 Chromium `AudioManagerAndroid` 强制要求同时声明普通权限 `android.permission.MODIFY_AUDIO_SETTINGS`。
+- **修复内容**：
+  1. `AndroidManifest.xml` 补齐 `MODIFY_AUDIO_SETTINGS`，`.github/workflows/build-android-apk.yml`（PR Debug 与 Release 双任务）同步断言校验；
+  2. `web/src/ai/micRecorder.ts` 对 `NotReadableError` / `OverconstrainedError` 增加一次 `getUserMedia({ audio: true })` 降级回退，提升国产安卓 ROM 兼容性；
+  3. 更新默认推荐模型名：阿里云百炼 `dashscope.defaultModel` → `qwen3.8-flash`，DeepSeek `deepseek.defaultModel` → `deepseek-flash`，并在 `web/src/ai/client.ts`（`buildProviderChatExtras`）针对默认开启思考模式的混合模型显式关闭 thinking（`enable_thinking: false` / `thinking: { type: "disabled" }`），避免连通测试 `max_tokens: 16` 耗尽与首句 TTS 延迟；
+  4. `web/src/ai/client.ts` 对 HTTP `401` / `403` 保留脱敏后的上游摘要（如 `Free quota exhausted`），同时严守 `redactSecret()` 绝不泄露密钥；`web/src/main.ts` 在 `not_started` 提前松手分支递增 `holdTalkGen` 防止迟到异常双 Toast；
+  5. `web/android/app/build.gradle` 默认版本递进至 `versionCode 5` / `versionName "1.0.5"`，并在 `AGENTS.md` 已知雷区记录 WebView 录音双权限要求。
